@@ -1,0 +1,14 @@
+{
+    "id": "{02FEA05F-C75B-4E67-A294-59E711D7F9E5}",
+    "name": "JVHeizomat",
+    "type": 3,
+    "vendor": "JV",
+    "aliases": [
+        "Heizomat Monitor"
+    ],
+    "parentRequirements": [],
+    "childRequirements": [],
+    "implemented": [],
+    "prefix": "JVH",
+    "url": "https://github.com/johannes-veit/Heizomat-St-rung"
+}

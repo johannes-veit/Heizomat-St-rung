@@ -1,0 +1,12 @@
+{
+    "id": "{A87FEB1A-94F3-4ECB-803D-1830BBE969FB}",
+    "author": "johannes-veit",
+    "name": "JVHeizomat",
+    "url": "https://github.com/johannes-veit/Heizomat-St-rung",
+    "compatibility": {
+        "version": "9.0"
+    },
+    "version": "0.2",
+    "build": 2,
+    "date": 1798099200
+}

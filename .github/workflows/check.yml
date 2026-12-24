@@ -1,0 +1,42 @@
+name: Firmware and Symcon checks
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PHP syntax and receiver tests
+        run: |
+          php -l JVHeizomat/module.php
+          php -l libs/ReceiverLogic.php
+          php -l libs/Tile.php
+          php tests/test_receiver.php
+          php tests/test_tile.php
+      - name: C++ host regression
+        run: |
+          for f in tests/test_*.cpp; do
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror -I libs/firmware/HeizomatMonitor "$f" -o /tmp/heizomat-test
+            /tmp/heizomat-test
+          done
+      - name: Browser logic
+        run: |
+          node tests/test_status_browser.cjs
+          node tests/test_ota_browser.cjs
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: 1.6.1
+      - name: Build for AtomS3U 8MB
+        run: |
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core install esp32:esp32@3.3.7 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli compile --fqbn 'esp32:esp32:esp32s3:FlashSize=8M,PartitionScheme=default_8MB,USBMode=hwcdc,CDCOnBoot=cdc,PSRAM=disabled,FlashMode=qio' --output-dir "$RUNNER_TEMP/heizomat" libs/firmware/HeizomatMonitor
+          mkdir -p "$RUNNER_TEMP/ota"
+          cp "$RUNNER_TEMP/heizomat/HeizomatMonitor.ino.bin" "$RUNNER_TEMP/ota/HEIZOMAT_AtomS3U_OTA.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HEIZOMAT-AtomS3U-OTA
+          path: ${{ runner.temp }}/ota/HEIZOMAT_AtomS3U_OTA.bin
