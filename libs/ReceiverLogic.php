@@ -5,7 +5,8 @@ function jvhDefault($now) {
             'lastSeen'=>0,'created'=>$now,'counter'=>0,'lastAlarm'=>0,
             'alarm'=>false,'armed'=>false,'audio'=>false,'candidate'=>false,'storage'=>false,'pushOK'=>false,'journalOK'=>false,
             'journalReset'=>false,'fw'=>'','remotePushCount'=>0,'count'=>0,'due'=>0,'missed'=>0,
-            'offlineSent'=>false,'faultSent'=>false,'retryAt'=>0,'pushResult'=>'Noch keine Nachricht'];
+            'offlineSent'=>false,'faultSent'=>false,'retryAt'=>0,'pushResult'=>'Noch keine Nachricht',
+            'faultGeneration'=>0,'pushError'=>false];
 }
 function jvhDecode($body,$secret,$now) {
     if (!is_string($body)||strlen($body)>2048||!preg_match('/^[a-f0-9]{64}$/D',$secret)) return null;
@@ -32,7 +33,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=180) {
     $p=$decoded['frame'];$sig=$decoded['sig'];
     if ($s['boot']===$p['boot']) {
         if ($p['seq']===$s['seq']&&hash_equals($s['sig'],$sig))return 'duplicate';
-        if ($p['seq']<=$s['seq']||$p['ts']<$s['ts'])return 'stale';
+        if ($p['seq']<=$s['seq'])return 'stale';
     } else {
         if (in_array($p['boot'],$s['retired'],true)||($s['boot']!==''&&$p['ts']<=$s['ts']))return 'stale';
         if ($s['boot']!=='') {
@@ -42,7 +43,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=180) {
             if (count($s['retired'])>64)array_shift($s['retired']);
         }
     }
-    $first=$s['lastSeen']===0;$oldAlarm=$s['alarm'];
+    $first=$s['lastSeen']===0;$oldAlarm=$s['alarm'];$oldFault=jvhFault($s);
     $increase=$first?0:max(0,$p['alarms']-$s['counter']);
     $counterReset=!$first&&$p['alarms']<$s['counter'];
     $newAlarm=(bool)$p['alarm'];
@@ -53,7 +54,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=180) {
         $s['missed']=min(1000000,$s['missed']+1);
     if ($newAlarm&&(!$oldAlarm||$increase>0)) {$s['count']=0;$s['due']=$now;$s['retryAt']=0;}
     elseif (!$newAlarm) {$s['count']=0;$s['due']=0;}
-    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=$p['ts'];$s['sig']=$sig;
+    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=max($s['ts'],$p['ts']);$s['sig']=$sig;
     // Use the time of the authenticated snapshot, not its arrival time: a
     // delayed frame must not extend online status for a further 180 seconds.
     $s['lastSeen']=min($now,$p['ts']);
@@ -64,7 +65,11 @@ function jvhApply(&$s,$decoded,$now,$timeout=180) {
     $s['journalOK']=$s['journalOK']&&!$s['journalReset'];
     $s['fw']=$p['fw'];$s['remotePushCount']=$p['push_count'];
     if (!jvhOffline($s,$now,$timeout))$s['offlineSent']=false;
-    if ($s['armed']&&$s['audio']&&$s['storage']&&$s['pushOK']&&$s['journalOK'])$s['faultSent']=false;
+    if (!jvhFault($s))$s['faultSent']=false;
+    elseif ($first||!$oldFault) {
+        $s['faultGeneration']=($s['faultGeneration']+1)%2147483647;
+        $s['faultSent']=false;
+    }
     return 'new';
 }
 function jvhOffline($s,$now,$timeout) {
@@ -73,6 +78,16 @@ function jvhOffline($s,$now,$timeout) {
 }
 function jvhFault($s) {return !$s['armed']||!$s['audio']||!$s['storage']||!$s['pushOK']||!$s['journalOK'];}
 function jvhInterval($n) {return $n<3?300:($n<10?1800:3600);}
+function jvhNormalizeClock(&$s,$now) {
+    $changed=false;
+    // A wall-clock correction must not suppress a reserved retry for hours.
+    if ($s['retryAt']>$now+60) {$s['retryAt']=$now+60;$changed=true;}
+    $maxWait=$s['count']?jvhInterval($s['count']):0;
+    if ($s['alarm']&&$s['due']>$now+$maxWait) {
+        $s['due']=$now+$maxWait;$changed=true;
+    }
+    return $changed;
+}
 function jvhNextPush($s,$now,$timeout) {
     if (!$s['lastSeen']||$now<$s['retryAt'])return null;
     $offline=jvhOffline($s,$now,$timeout);
@@ -83,8 +98,8 @@ function jvhNextPush($s,$now,$timeout) {
     return null;
 }
 function jvhPushResult(&$s,$job,$ok,$now) {
-    if (!$ok){$s['retryAt']=$now+60;$s['pushResult']='Versand nicht bestaetigt; Wiederholung in 60 s';return;}
-    $s['retryAt']=0;$s['pushResult']='Symcon hat Push-Auftrag angenommen';
+    if (!$ok){$s['pushError']=true;$s['retryAt']=$now+60;$s['pushResult']='Versand nicht bestaetigt; Wiederholung in 60 s';return;}
+    $s['pushError']=false;$s['retryAt']=0;$s['pushResult']='Symcon hat Push-Auftrag angenommen';
     if ($job['kind']==='alarm') {
         $s['count']=min(4294967295,$s['count']+1);$s['due']=$now+jvhInterval($s['count']);
     } elseif ($job['kind']==='offline')$s['offlineSent']=true;
@@ -99,6 +114,7 @@ function jvhReserve(&$s,$now,$timeout) {
     $job['reservedAt']=$now+60;
     $job['counter']=$s['counter'];$job['lastAlarm']=$s['lastAlarm'];
     $job['count']=$s['count'];$job['due']=$s['due'];$job['missed']=$s['missed'];
+    $job['lastSeen']=$s['lastSeen'];$job['faultGeneration']=$s['faultGeneration'];
     $s['retryAt']=$job['reservedAt'];
     return $job;
 }
@@ -111,14 +127,14 @@ function jvhComplete(&$s,$job,$ok,$now,$timeout) {
         $s['lastAlarm']!==$job['lastAlarm']||$s['count']!==$job['count']||$s['due']!==$job['due'])) {
         $s['retryAt']=0;return false;
     }
-    if (($kind==='offline'&&!jvhOffline($s,$now,$timeout))||
-        ($kind==='fault'&&(!jvhFault($s)||jvhOffline($s,$now,$timeout)))) {
+    if (($kind==='offline'&&(!jvhOffline($s,$now,$timeout)||$s['lastSeen']!==$job['lastSeen']))||
+        ($kind==='fault'&&(!jvhFault($s)||jvhOffline($s,$now,$timeout)||$s['faultGeneration']!==$job['faultGeneration']))) {
         $s['retryAt']=0;return false;
     }
     if ($kind==='missed'&&$ok) {
         // Preserve additional missed incidents received while the push ran.
         $s['missed']=max(0,$s['missed']-$job['missed']);
-        $s['retryAt']=0;$s['pushResult']='Symcon hat Push-Auftrag angenommen';
+        $s['pushError']=false;$s['retryAt']=0;$s['pushResult']='Symcon hat Push-Auftrag angenommen';
     } else jvhPushResult($s,$job,$ok,$now);
     return true;
 }

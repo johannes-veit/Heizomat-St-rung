@@ -57,3 +57,26 @@ $p['seq']=9;$p['ts']=$n+370;
 jvhApply($s,incoming($p,$key,$n+370),$n+370);
 ck(!jvhComplete($s,$job,true,$n+371,180)&&!$s['offlineSent'],'recovery during offline push');
 echo "PASS: delayed-snapshot freshness, offline deduplication, short incident, concurrent receiver/push and new incident isolation.\n";
+// Subsequent NTP correction in same boot, newer authenticated sequence
+// accepted; high-water timestamp for cross-boot replay prevention retained.
+$p['seq']=10;$p['ts']=$n+360;
+ck(jvhApply($s,incoming($p,$key,$n+371),$n+371)==='new','newer sequence within time window after clock correction');
+ck($s['ts']===$n+370&&$s['lastSeen']===$n+360,'retains replay watermark and conservative freshness');
+$p['seq']=11;$p['ts']=$n+372;$p['audio']=0;
+jvhApply($s,incoming($p,$key,$n+372),$n+372);
+$job=jvhReserve($s,$n+372,180);ck($job['kind']==='fault','fault reservation');
+$p['seq']=12;$p['ts']=$n+373;$p['audio']=1;
+jvhApply($s,incoming($p,$key,$n+373),$n+373);
+$p['seq']=13;$p['ts']=$n+374;$p['audio']=0;
+jvhApply($s,incoming($p,$key,$n+374),$n+374);
+ck(!jvhComplete($s,$job,true,$n+375,180)&&!$s['faultSent'],'old fault completion cannot silence new fault');
+// An old offline alert cannot acknowledge a distinct subsequent outage.
+$p['seq']=14;$p['ts']=$n+376;$p['audio']=1;
+jvhApply($s,incoming($p,$key,$n+376),$n+376);
+$job=jvhReserve($s,$n+556,180);ck($job['kind']==='offline','first outage');
+$p['seq']=15;$p['ts']=$n+557;
+jvhApply($s,incoming($p,$key,$n+557),$n+557);
+ck(!jvhComplete($s,$job,true,$n+737,180)&&!$s['offlineSent'],'old outage completion must not silence new outage');
+$s['alarm']=true;$s['count']=0;$s['due']=$n+99999;$s['retryAt']=$n+99999;
+ck(jvhNormalizeClock($s,$n+738)&&$s['retryAt']===$n+798&&$s['due']===$n+738,'bounded retry after clock rollback');
+echo "PASS: clock adjustment, independent fault generations and separate outage completion.\n";

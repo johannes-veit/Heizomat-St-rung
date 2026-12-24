@@ -1,26 +1,26 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC3**, Symcon-Modul 0.2 Build 3. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC3**, Symcon-Modul 0.2 Build 4. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## Installation in IP-Symcon
 
 1. Im Modul-Control die GitHub-Adresse `https://github.com/johannes-veit/Heizomat-St-rung` (Branch `main`) hinzufügen.
-2. Instanz **JVHeizomat** anlegen. Der native Empfänger registriert `/hook/jvheizomat` und erzeugt automatisch einen individuellen Schlüssel in einem internen Attribut. Bestehende fremde WebHooks werden nicht überschrieben; nur eine Instanz betreiben.
+2. Instanz **JVHeizomat** anlegen. Der native Empfänger registriert `/hook/jvheizomat` und erzeugt automatisch einen individuellen Schlüssel in einem internen Attribut. Bestehende fremde WebHooks werden nicht überschrieben; nur eine Instanz betreiben. Der Watchdog prüft die WebHook-Konfiguration alle 30 s und registriert bei Verlust der Bereitschaft bzw. Wechsel der WebHook-Control-Instanz erneut.
 3. In der Instanz den eigenen WebFront-Konfigurator für Push auswählen, übernehmen, Test-Push auslösen. Zugeordnete Mobilgeräte müssen korrekt eingerichtet sein.
 4. **Kopplungscode anzeigen**. Der Code enthält die aus Symcon Connect abgeleitete HTTPS-Adresse und den geheimen HMAC-Schlüssel. Nicht veröffentlichen. Im lokalen Webinterface der Firmware ab 0.2.5-RC3 unter „IP-Symcon Connect“ in das Passwortfeld „Kopplungscode aus JVHeizomat“ einfügen und speichern. Die Verbindung wird automatisch aktiviert. Alternativ sind URL und Schlüssel einzeln konfigurierbar.
 5. Die Variable **Heizomat** in die gewünschte Visualisierung übernehmen. Keine Diagnosevariablen verlinken; diese sind standardmäßig ausgeblendet und im Objektbaum verfügbar (versteckte Objekte einblenden).
 
 | Anzeige | Bedingung |
 | --- | --- |
-| Keine Störung – grün, statisch | Gültige Lebenszeichen, keine bestätigte Störung, Überwachung intakt |
-| Störung – rot pulsierend | Bestätigter Alarm oder technische Überwachungsstörung, Verbindung besteht |
-| Verbindung unterbrochen – gelb, statisch | Noch nicht verbunden, Empfänger nicht aktiv oder letztes gültiges Lebenszeichen älter als 180 s (einstellbar) |
+| Keine Störung – Pastellgrün, statisch | Gültige Lebenszeichen, keine bestätigte Störung, Überwachung intakt |
+| Störung – sanft pastellrot pulsierend | Bestätigter Alarm oder technische Überwachungsstörung einschließlich fehlendem/fehlgeschlagenem Symcon-Push, Verbindung besteht |
+| Verbindung unterbrochen – Pastellgelb, statisch | Noch nicht verbunden, Empfänger nicht aktiv oder letztes gültiges Lebenszeichen älter als 180 s (einstellbar) |
 
-Bei gleichzeitigem Kommunikationsausfall zeigt die Kachel gelb; letzter Alarmzustand und Alarm-Push-Folge bleiben erhalten. Die Kachel enthält ausschließlich den jeweiligen Text, ohne weitere Werte oder Schaltflächen. Reduzierte Animationen werden gemäß Betriebssystem-/Browser-Einstellung berücksichtigt.
+Bei gleichzeitigem Kommunikationsausfall zeigt die Kachel gelb; letzter Alarmzustand und Alarm-Push-Folge bleiben erhalten. Die Kachel enthält ausschließlich den jeweiligen Text, ohne weitere Werte oder Schaltflächen. Originalfarbtöne aus JVGaragentor/JVSchiebetor: Grün #9de1ba, statisches Gelb #f3d893, Rot #f9d5d0 bis #ec9992 mit 1,6-s-Puls und schwarzer Schrift. Reduzierte Animationen werden gemäß Betriebssystem-/Browser-Einstellung berücksichtigt.
 
 ## Datenweg und Alarm
 
-Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; ein festhängender Netzwerkkanal wird nach dem kontrollierten Neustart separat bis zu 15 Minuten pausiert, um wiederholte Neustarts und Verlust der Zeitqualifikation zu vermeiden. Echte Alarme haben Vorrang vor Testmeldungen. Ein dauerhaft fehlerhaftes Journal wird als Überwachungsstörung angezeigt; Symcon verwendet separat den ausgewählten WebFront-Empfänger. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, nach 180 s ohne gültigen neuen Zustand offline. Wiederholte Telegramme verlängern Online-Status nicht. Verspätete Telegramme zählen nur bis zur Frist ab dem signierten Aufnahmezeitpunkt, nicht ab Eingang. Ein langsamer Push hält keine Empfangssperre; sein Ergebnis wird nur dem reservierten Ereignis zugeordnet. Bestätigte, vor dem Erst-Push beendete Alarme werden nachgemeldet.
+Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; ein festhängender Netzwerkkanal wird nach dem kontrollierten Neustart separat bis zu 15 Minuten pausiert, um wiederholte Neustarts und Verlust der Zeitqualifikation zu vermeiden. Echte Alarme haben Vorrang vor Testmeldungen. Ein dauerhaft fehlerhaftes Journal wird als Überwachungsstörung angezeigt; Symcon verwendet separat den ausgewählten WebFront-Empfänger. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, nach 180 s ohne gültigen neuen Zustand offline. Wiederholte Telegramme verlängern Online-Status nicht. Verspätete Telegramme zählen nur bis zur Frist ab dem signierten Aufnahmezeitpunkt, nicht ab Eingang. Ein langsamer Push hält keine Empfangssperre; Empfängerwechsel, neue Störungs-/Offline-Episoden und Uhrzeitkorrekturen werden separat geprüft. Das Ergebnis wird nur dem reservierten Ereignis zugeordnet. Bestätigte, vor dem Erst-Push beendete Alarme werden nachgemeldet.
 
 Standardmäßig 5 Minuten wiederkehrendes passendes Piepen zur ersten Meldung. Zwei weitere Meldungen im Abstand von 5 Minuten, Meldung 4–10 alle 30 Minuten, ab Meldung 11 unbegrenzt alle 60 Minuten bis zum Alarmende. Symcon übernimmt den bereits bestätigten Alarm direkt. Ein lokal gespeicherter Ereigniszähler ermöglicht begrenzte Nachmeldung; keine garantierte Handy-Zustellung.
 

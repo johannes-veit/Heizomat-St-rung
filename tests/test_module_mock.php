@@ -4,7 +4,7 @@
 define('VARIABLE_PRESENTATION_WEB_CONTENT','web');
 define('VARIABLE_PRESENTATION_LEGACY','legacy');
 class IPSModuleStrict {
-    public $InstanceID=100,$values=[],$attrs=[],$props=[],$timers=[],$status=0,$writes=[];
+    public $InstanceID=100,$values=[],$attrs=[],$props=[],$timers=[],$status=0,$writes=[],$failStateWrite=false;
     public function Create():void{}
     public function ApplyChanges():void{}
     protected function ProcessHookData():void{}
@@ -16,7 +16,7 @@ class IPSModuleStrict {
     protected function ReadAttributeString($k){return $this->attrs[$k];}
     protected function ReadAttributeBoolean($k){return $this->attrs[$k];}
     protected function ReadAttributeInteger($k){return $this->attrs[$k];}
-    protected function WriteAttributeString($k,$v){$this->attrs[$k]=$v;}
+    protected function WriteAttributeString($k,$v){if($k==='State'&&$this->failStateWrite)throw new RuntimeException('test storage failure');$this->attrs[$k]=$v;}
     protected function WriteAttributeBoolean($k,$v){$this->attrs[$k]=$v;}
     protected function WriteAttributeInteger($k,$v){$this->attrs[$k]=$v;}
     protected function RegisterVariableString($k,$n,$p,$o){return $this->reg($k,'');}
@@ -37,8 +37,9 @@ function IPS_GetInstanceListByModuleID($id){
     return [100];
 }
 function IPS_GetProperty($id,$name){return json_encode($GLOBALS['hooks']);}
-function IPS_GetInstance($id){return ['ModuleInfo'=>['ModuleID'=>'mock','ModuleName'=>$id===300?'WebFront Configurator':'Other']];}
-function IPS_GetInstanceList(){return [100,200,201,300];}
+function IPS_GetInstance($id){return ['ModuleInfo'=>['ModuleID'=>'mock','ModuleName'=>in_array($id,[300,301],true)?'WebFront Configurator':'Other']];}
+function IPS_GetInstanceList(){return [100,200,201,300,301];}
+function IPS_InstanceExists($id){return in_array($id,[100,200,201,300,301],true);}
 function IPS_GetName($id){return 'Test WebFront';}
 function IPS_SetHidden($id,$hidden){}
 function CC_GetUrl($id){return 'https://test-123.ipmagic.de/';}
@@ -49,19 +50,25 @@ function WFC_PushNotification($target,$title,$text,$sound,$id){
     if(isset($GLOBALS['locks']['JVH_RX_100']))throw new RuntimeException('receiver locked while pushing');
     ++$GLOBALS['pushCalls'];
     if(isset($GLOBALS['duringPush']))($GLOBALS['duringPush'])();
-    return true;
+    return $GLOBALS['pushOK']??true;
 }
 function ensure($ok,$msg){if(!$ok)throw new RuntimeException($msg);}
 $GLOBALS['allowHook']=false;$GLOBALS['hooks']=[];$GLOBALS['locks']=[];$GLOBALS['pushCalls']=0;
 require __DIR__.'/../JVHeizomat/module.php';
-$m=new JVHeizomat();$m->Create();ensure($m->status===201,'hook unavailable at startup');
+class TestableHeizomat extends JVHeizomat {
+    public $body='',$response=[];
+    protected function JvhReadHookBody(){return $this->body;}
+    protected function JvhReply(int $status,array $payload):void{$this->response=[$status,$payload];}
+    public function Request($method,$body){$_SERVER['REQUEST_METHOD']=$method;$this->body=$body;$this->ProcessHookData();return $this->response;}
+}
+$m=new TestableHeizomat();$m->Create();ensure($m->status===201,'hook unavailable at startup');
 $secret=$m->attrs['Secret'];ensure(strlen($secret)===64,'generated once');
 $GLOBALS['allowHook']=true;$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===102&&$m->timers['Watchdog']===10000,'retry correct');
 ensure($m->attrs['Secret']===$secret&&str_starts_with($m->GetPairingCode(),'JVH1|https://test-123.ipmagic.de/hook/jvheizomat|'),'pairing unchanged');
 $m->props['PushTarget']=300;
 ensure($m->TestPush()&&$GLOBALS['pushCalls']===1,'target selected');
-$n=time();$s=jvhDefault($n);$s['lastSeen']=$n;$s['alarm']=$s['armed']=$s['audio']=$s['storage']=$s['pushOK']=$s['journalOK']=true;$s['counter']=1;$s['lastAlarm']=$n;$s['due']=$n;
+$n=time();$s=jvhDefault($n);$s['lastSeen']=$n;$s['alarm']=$s['armed']=$s['audio']=$s['storage']=$s['pushOK']=$s['journalOK']=true;$s['counter']=1;$s['lastAlarm']=$n;$s['due']=$n;$s['boot']='0123456789abcdef';$s['seq']=1;$s['ts']=$n;$s['sig']=str_repeat('a',64);
 $m->attrs['State']=json_encode($s);
 $GLOBALS['duringPush']=function()use($m){
     // Emulate a new event through the receiver while WFC waits.
@@ -75,10 +82,44 @@ $s=json_decode($m->attrs['State'],true);
 ensure($s['counter']===2&&$s['count']===0,'stale push completion cannot consume new incident');
 $m->Tick();$s=json_decode($m->attrs['State'],true);
 ensure($s['count']===1&&str_contains($m->values['Tile'],'>Störung<'),'alarm red and push accepted');
-$s['lastSeen']=time()-180;$m->attrs['State']=json_encode($s);$m->Tick();
+// A slow push to a previous target must not consume the incident.
+$s['count']=0;$s['due']=time();$s['retryAt']=0;$m->attrs['State']=json_encode($s);
+$GLOBALS['duringPush']=function()use($m){$m->props['PushTarget']=301;};
+$m->Tick();unset($GLOBALS['duringPush']);
+$s=json_decode($m->attrs['State'],true);ensure($s['count']===0&&$s['retryAt']===0,'changed target preserves alarm');
+$m->Tick();$s=json_decode($m->attrs['State'],true);ensure($s['count']===1,'new target gets pending alarm');
+// Build 3 state migration must preserve alarm and secret.
+unset($s['faultGeneration'],$s['pushError']);$s['alarm']=false;$s['count']=0;$s['due']=0;$m->attrs['State']=json_encode($s);$m->ApplyChanges();
+ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->attrs['Secret']===$secret,'build 3 migration green with old pairing');
+$m->props['PushTarget']=0;$m->Tick();ensure(str_contains($m->values['Tile'],'>Störung<')&&!$m->values['SymconPushReady'],'missing target cannot look healthy');
+$m->props['PushTarget']=300;$GLOBALS['pushOK']=false;
+ensure(!$m->TestPush()&&str_contains($m->values['Tile'],'>Störung<'),'failed test push red');
+$GLOBALS['pushOK']=true;
+ensure($m->TestPush()&&str_contains($m->values['Tile'],'Keine Störung'),'successful test clears local push fault');
+$s=json_decode($m->attrs['State'],true);$s['lastSeen']=time()-180;$m->attrs['State']=json_encode($s);$m->Tick();
 ensure(str_contains($m->values['Tile'],'Verbindung unterbrochen'),'watchdog yellow');
-$GLOBALS['hooks']=[['Hook'=>'/hook/jvheizomat','TargetID'=>999]];$m->ApplyChanges();
+$GLOBALS['hooks']=[['Hook'=>'/hook/jvheizomat','TargetID'=>999]];$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===201&&!$m->attrs['HookReady'],'foreign hook never replaced');
 ensure($m->attrs['Secret']===$secret,'configuration preserved');
+$GLOBALS['hooks']=[];$m->attrs['HookRetryAt']=0;$m->Tick();
+ensure($m->status===102&&$m->attrs['HookReady'],'recovers after conflict removed');
+$m->attrs['State']='bad JSON';$m->Tick();ensure($m->attrs['StateFault']&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'corrupt state fails visibly');
 ensure(empty($GLOBALS['locks']),'all locks released');
+// Run the actual hook handler with an injected request and response, not a
+// separate implementation. Restore a valid on-disk state to test recovery.
+$m->attrs['State']=json_encode(jvhDefault(time()));
+$n=time();$p=['v'=>1,'device'=>'heizomat','fw'=>'0.2.5-RC3','boot'=>'0123456789abcdef','seq'=>1,'ts'=>$n,'armed'=>1,'alarm'=>0,'candidate'=>0,'audio'=>1,'storage'=>1,'push_ok'=>1,'journal_ok'=>1,'alarms'=>0,'last_alarm'=>0,'push_count'=>0];
+$encoded=base64_encode(json_encode($p));
+$signature=hash_hmac('sha256',$encoded,$secret);
+$envelope=json_encode(['p'=>$encoded,'sig'=>$signature]);
+ensure($m->Request('GET',$envelope)[0]===405,'method check');
+ensure($m->Request('POST','{}')[0]===403,'HMAC rejection');
+$m->failStateWrite=true;
+ensure($m->Request('POST',$envelope)[0]===500&&$m->attrs['StateFault'],'persistence fault no ACK');
+$m->failStateWrite=false;
+$r=$m->Request('POST',$envelope);
+ensure($r[0]===200&&$r[1]['ack']===hash_hmac('sha256','ack:'.$signature,$secret),'verified persistence and signed ACK');
+ensure(!$m->attrs['StateFault']&&str_contains($m->values['Tile'],'Keine Störung'),'authenticated snapshot resolves transient state fault');
+$state=$m->attrs['State'];ensure($m->Request('POST',$envelope)[0]===200&&$m->attrs['State']===$state,'duplicate ACK without state refresh');
+ensure(empty($GLOBALS['locks']),'all handler locks released');
 echo "PASS: simulated module lifecycle, retry after startup, pairing preservation, push target, receiver not blocked during push, stale completion, watchdog and hook conflict.\n";
