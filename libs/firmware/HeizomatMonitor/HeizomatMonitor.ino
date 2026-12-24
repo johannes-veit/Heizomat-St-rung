@@ -14,13 +14,15 @@
 #include <time.h>
 #include "DeviceConfig.h"
 #include "TrustRoots.h"
+#include "SymconTrustRoots.h"
+#include <mbedtls/error.h>
 #include "StatusView.h"
 #include "UpdateSafety.h"
 #include "SymconCore.h"
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC3";
+constexpr const char* VERSION="0.2.5-RC4";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -33,7 +35,7 @@ I2SClass mic;
 QueueHandle_t notices=nullptr;
 TaskHandle_t audioHandle=nullptr,pushHandle=nullptr,supervisorHandle=nullptr;
 QueueHandle_t pushJobs=nullptr,pushResults=nullptr;
-struct PushResult {uint32_t id=0;int code=0;uint32_t retrySec=0;bool accepted=false,sym=false;};
+struct PushResult {uint32_t id=0;int code=0,tlsError=0;uint32_t retrySec=0;bool accepted=false,sym=false;};
 struct NetJob {hm::Notice notice{};hm::SymFrame frame{};bool sym=false;};
 hm::SymConfig symCfg;
 hm::SymJournal symJournal;
@@ -41,7 +43,7 @@ hm::SymSchedule symSchedule;
 bool symInFlight=false,symJournalOK=true,symConfigOK=true;
 uint64_t symStarted=0;
 uint32_t symSeq=0,symPauseEpoch=0,pushPauseEpoch=0;
-int symHttp=0;
+int symHttp=0,symTlsError=0;
 String symStatus="Noch kein Lebenszeichen";
 uint32_t inFlight=0,lastTestAccepted=0;
 uint64_t pushStarted=0;
@@ -392,14 +394,15 @@ PushResult performSymcon(const hm::SymFrame& frame){
  snprintf(ackInput,sizeof ackInput,"ack:%s",signature);
  // ackInput needs 4+64+1; verify HMAC of request signature is returned by receiver.
  if(!hmacHex(symCfg.secret,ackInput,ack)){r.code=-1204;return r;}
- WiFiClientSecure tls;tls.setCACert(HM_ROOTS);tls.setHandshakeTimeout(5);
- HTTPClient http;http.setReuse(false);http.setConnectTimeout(3500);http.setTimeout(4000);
+ WiFiClientSecure tls;tls.setCACert(HM_SYMCON_ROOTS);tls.setHandshakeTimeout(10);
+ HTTPClient http;http.setReuse(false);http.setConnectTimeout(5000);http.setTimeout(5000);
  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
  const char* headers[]={"Retry-After"};http.collectHeaders(headers,1);
  if(!http.begin(tls,symCfg.url)){r.code=-1205;return r;}
  String body=String("{\"p\":\"")+encoded+"\",\"sig\":\""+signature+"\"}";
  http.addHeader("Content-Type","application/json");
  r.code=http.POST(body);
+ if(r.code<0){char detail[160];r.tlsError=tls.lastError(detail,sizeof detail);}
  long retry=http.header("Retry-After").toInt();if(retry>0)r.retrySec=uint32_t(std::min<long>(retry,3600));
  if(r.code>=400&&r.code<500&&r.code!=429)r.retrySec=std::max<uint32_t>(120,r.retrySec);
  if(r.code==200&&http.getSize()<=2048){
@@ -463,7 +466,7 @@ void sendOne(){
  if(pushResults&&xQueueReceive(pushResults,&r,0)==pdTRUE){
   if(r.sym){
    if(!symInFlight||r.id!=symSeq){symStatus="Interner Symcon-Queue-Konflikt";saveOutbox();ESP.restart();return;}
-   symInFlight=false;symHttp=r.code;symSchedule.finish(t,r.accepted,r.retrySec);
+   symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
    symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":"Symcon nicht bestaetigt; Wiederholung geplant";
   }else{
   if(inFlight!=r.id||!outbox.count||outbox.items[0].id!=r.id){
@@ -633,7 +636,7 @@ String report(){
  s+="NTP gueltig: "+boolText(epoch()!=0)+" / Push konfiguriert: "+boolText(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token))+"\n";
  s+="Versand beeintraechtigt: "+boolText(deliveryDegraded)+"\n";
  s+="Symcon aktiviert: "+boolText(symCfg.enabled)+" / Konfiguration intakt: "+boolText(symConfigOK)+" / Journal intakt: "+boolText(symJournalOK)+"\n";
- if(symCfg.enabled){uint64_t age=symSchedule.age(t);s+="Symcon: "+symStatus+" / HTTP "+String(symHttp)+" / letzte Bestaetigung s: "+(age==UINT64_MAX?String("nie"):String(uint32_t(age/1000)))+" / Alarmzaehler "+String(symJournal.count)+"\n";}
+ if(symCfg.enabled){uint64_t age=symSchedule.age(t);s+="Symcon: "+symStatus+" / HTTP "+String(symHttp)+" / TLS Fehlercode "+String(symTlsError)+" / letzte Bestaetigung s: "+(age==UINT64_MAX?String("nie"):String(uint32_t(age/1000)))+" / Alarmzaehler "+String(symJournal.count)+"\n";}
 
  s+="Push: "+pushStatus+" / HTTP "+String(lastHttp)+" / zuletzt angenommen ID "+String(lastAccepted)+" / Warteschlange "+String(outbox.count)+" / verlorene Ereignisse "+String(outbox.lost)+"\n";
  s+="Gespeicherte Mikrofonstoerung: "+boolText(outbox.micFaultActive)+"\n";
@@ -759,7 +762,7 @@ void symconStatusRoute(){
  if(!symConfigOK)text="Symcon-Konfiguration fehlerhaft.";
  else if(!symCfg.enabled)text="Symcon deaktiviert.";
  else{
-  text=symStatus+" / HTTP "+String(symHttp);
+  text=symStatus+" / HTTP "+String(symHttp)+" / TLS Fehlercode "+String(symTlsError);
   uint64_t age=symSchedule.age(ms());
   if(age!=UINT64_MAX)text+=" / letzte signierte Bestaetigung vor "+String(uint32_t(age/1000))+" s";
  }
@@ -776,7 +779,7 @@ void symconSave(){
  }else if(!copyField("url",c.url,true)||!copyField("secret",c.secret,true)||!hm::scValid(c)){badConfig();return;}
  if(!saveSymConfig(c)){symConfigOK=false;web.send(500,"text/plain","Symcon-Konfiguration nicht sicher gespeichert. Pushover unveraendert.");return;}
  // No reboot, no scharfschaltung changes, immutable config during worker use.
- symCfg=c;symConfigOK=true;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symHttp=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
+ symCfg=c;symConfigOK=true;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symHttp=0;symTlsError=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
  web.sendHeader("Location","/");web.send(303,"text/plain","Symcon gespeichert. Kein Neustart.");
 }
 void saveRoute(){
