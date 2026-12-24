@@ -147,6 +147,18 @@ struct Outbox {
  bool startMicFault(uint32_t tm){if(micFaultActive)return true;micFaultActive=1;return add(PUSH_MIC_FAULT,tm);}
  bool endMicFault(uint32_t tm){if(!micFaultActive)return true;micFaultActive=0;return add(PUSH_MIC_RECOVERY,tm);}
  void removeAt(unsigned i){if(i>=count)return;if(items[i].id==series.pendingId)series.pendingId=0;for(unsigned j=i+1;j<count;++j)items[j-1]=items[j];items[--count]={};}
+ // Promote the current real alarm, then an older real alarm, ahead of
+ // test/fault/reminder traffic. Never reorder an in-flight head.
+ bool promoteAlarm(uint32_t inFlight){
+  if(inFlight||count<2)return false;
+  unsigned pick=count;
+  if(incidentActive&&!series.accepted&&series.pendingId){
+   for(unsigned i=0;i<count;++i)if(items[i].id==series.pendingId&&items[i].kind==PUSH_ALARM){pick=i;break;}
+  }
+  if(pick==count)for(unsigned i=0;i<count;++i)if(items[i].kind==PUSH_ALARM){pick=i;break;}
+  if(pick==count||pick==0)return false;
+  Notice n=items[pick];for(unsigned i=pick;i>0;--i)items[i]=items[i-1];items[0]=n;return true;
+ }
  void pop(){removeAt(0);}
 };
 constexpr size_t LEGACY_QUEUE_SIZE=offsetof(Outbox,series);

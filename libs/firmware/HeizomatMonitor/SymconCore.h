@@ -44,7 +44,16 @@ inline bool scPairing(const char* code,SymConfig& out){
  if(!scValid(c))return false;
  out=c;return true;
 }
-inline bool scPauseActive(uint32_t until,uint32_t now,uint64_t uptime){return until&&uptime<900000&&(until==1||now<until);}
+// A watchdog reboot must not create a reboot loop while the microphone
+// qualifies an alarm. The pause marker also works when NTP is not yet valid.
+constexpr uint32_t NET_QUARANTINE_SEC=900;
+inline bool scPauseActive(uint32_t until,uint32_t now,uint64_t uptime){
+ if(!until||uptime>=uint64_t(NET_QUARANTINE_SEC)*1000)return false;
+ return until==1||!now||now<until;
+}
+inline uint32_t netPauseDeadline(uint32_t now){
+ return now&&now<=UINT32_MAX-NET_QUARANTINE_SEC?now+NET_QUARANTINE_SEC:1;
+}
 struct SymJournal {
  uint32_t magic=SJ_MAGIC, count=0,lastAlarm=0;
  bool valid()const{return magic==SJ_MAGIC;}

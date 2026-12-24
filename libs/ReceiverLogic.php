@@ -23,12 +23,12 @@ function jvhDecode($body,$secret,$now) {
         if (!isset($p[$k])||!is_int($p[$k])||$p[$k]<0||$p[$k]>4294967295)return null;
     foreach (['armed','alarm','candidate','audio','storage','push_ok','journal_ok'] as $k)
         if (!isset($p[$k])||!is_int($p[$k])||($p[$k]!==0&&$p[$k]!==1))return null;
-    if (!$p['seq']||abs($now-$p['ts'])>180||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate'])||
+    if (!$p['seq']||!$p['ts']||abs($now-$p['ts'])>180||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate'])||
         ($p['last_alarm']&&$p['last_alarm']>$p['ts']+180))return null;
     return ['frame'=>$p,'sig'=>$e['sig'],'ack'=>hash_hmac('sha256','ack:'.$e['sig'],$secret)];
 }
 // Returns new, duplicate or stale. Duplicate is ACKed but cannot refresh heartbeat.
-function jvhApply(&$s,$decoded,$now) {
+function jvhApply(&$s,$decoded,$now,$timeout=180) {
     $p=$decoded['frame'];$sig=$decoded['sig'];
     if ($s['boot']===$p['boot']) {
         if ($p['seq']===$s['seq']&&hash_equals($s['sig'],$sig))return 'duplicate';
@@ -47,16 +47,23 @@ function jvhApply(&$s,$decoded,$now) {
     $counterReset=!$first&&$p['alarms']<$s['counter'];
     $newAlarm=(bool)$p['alarm'];
     if ($increase>0) $s['missed']=min(1000000,$s['missed']+max(0,$increase-($newAlarm?1:0)));
+    // A confirmed incident can end between two watchdog ticks or while the
+    // external push service is unavailable. Never silently lose its first push.
+    if ($oldAlarm&&$s['count']===0&&(!$newAlarm||$increase>0))
+        $s['missed']=min(1000000,$s['missed']+1);
     if ($newAlarm&&(!$oldAlarm||$increase>0)) {$s['count']=0;$s['due']=$now;$s['retryAt']=0;}
     elseif (!$newAlarm) {$s['count']=0;$s['due']=0;}
-    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=$p['ts'];$s['sig']=$sig;$s['lastSeen']=$now;
+    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=$p['ts'];$s['sig']=$sig;
+    // Use the time of the authenticated snapshot, not its arrival time: a
+    // delayed frame must not extend online status for a further 180 seconds.
+    $s['lastSeen']=min($now,$p['ts']);
     $s['counter']=$p['alarms'];$s['lastAlarm']=$p['last_alarm'];$s['alarm']=$newAlarm;$s['armed']=(bool)$p['armed'];
     $s['audio']=(bool)$p['audio'];$s['candidate']=(bool)$p['candidate'];$s['storage']=(bool)$p['storage'];
     $s['pushOK']=(bool)$p['push_ok'];$s['journalOK']=(bool)$p['journal_ok']&&!$counterReset;
     $s['journalReset']=$s['journalReset']||$counterReset;
     $s['journalOK']=$s['journalOK']&&!$s['journalReset'];
     $s['fw']=$p['fw'];$s['remotePushCount']=$p['push_count'];
-    $s['offlineSent']=false;
+    if (!jvhOffline($s,$now,$timeout))$s['offlineSent']=false;
     if ($s['armed']&&$s['audio']&&$s['storage']&&$s['pushOK']&&$s['journalOK'])$s['faultSent']=false;
     return 'new';
 }
@@ -83,6 +90,37 @@ function jvhPushResult(&$s,$job,$ok,$now) {
     } elseif ($job['kind']==='offline')$s['offlineSent']=true;
     elseif ($job['kind']==='missed')$s['missed']=0;
     elseif ($job['kind']==='fault')$s['faultSent']=true;
+}
+// A push can be slow. Its result must only affect the reservation it was
+// created for, never a new alarm or a cleared incident received in the meantime.
+function jvhReserve(&$s,$now,$timeout) {
+    $job=jvhNextPush($s,$now,$timeout);
+    if ($job===null)return null;
+    $job['reservedAt']=$now+60;
+    $job['counter']=$s['counter'];$job['lastAlarm']=$s['lastAlarm'];
+    $job['count']=$s['count'];$job['due']=$s['due'];$job['missed']=$s['missed'];
+    $s['retryAt']=$job['reservedAt'];
+    return $job;
+}
+function jvhComplete(&$s,$job,$ok,$now,$timeout) {
+    // The state lock is reacquired after sending. Heartbeats may have updated
+    // this state meanwhile; discard results that refer to a superseded incident.
+    if ($s['retryAt']!==$job['reservedAt'])return false;
+    $kind=$job['kind'];
+    if ($kind==='alarm' && (!$s['alarm']||$s['counter']!==$job['counter']||
+        $s['lastAlarm']!==$job['lastAlarm']||$s['count']!==$job['count']||$s['due']!==$job['due'])) {
+        $s['retryAt']=0;return false;
+    }
+    if (($kind==='offline'&&!jvhOffline($s,$now,$timeout))||
+        ($kind==='fault'&&(!jvhFault($s)||jvhOffline($s,$now,$timeout)))) {
+        $s['retryAt']=0;return false;
+    }
+    if ($kind==='missed'&&$ok) {
+        // Preserve additional missed incidents received while the push ran.
+        $s['missed']=max(0,$s['missed']-$job['missed']);
+        $s['retryAt']=0;$s['pushResult']='Symcon hat Push-Auftrag angenommen';
+    } else jvhPushResult($s,$job,$ok,$now);
+    return true;
 }
 function jvhStatus($s,$now,$timeout) {
     if (!$s['lastSeen'])return 'WARTE AUF ERSTES LEBENSZEICHEN';

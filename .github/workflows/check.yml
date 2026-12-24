@@ -16,6 +16,7 @@ jobs:
           php -l libs/Tile.php
           php tests/test_receiver.php
           php tests/test_tile.php
+          php tests/test_module_mock.php
       - name: C++ host regression
         run: |
           for f in tests/test_*.cpp; do

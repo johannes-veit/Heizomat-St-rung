@@ -1,4 +1,4 @@
-// HEIZOMAT MONITOR 0.2.5 RC2 - AtomS3U K125. Additional alarm only.
+// HEIZOMAT MONITOR 0.2.5 RC3 - AtomS3U K125. Additional alarm only.
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <WiFi.h>
@@ -20,7 +20,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC2";
+constexpr const char* VERSION="0.2.5-RC3";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -40,7 +40,7 @@ hm::SymJournal symJournal;
 hm::SymSchedule symSchedule;
 bool symInFlight=false,symJournalOK=true,symConfigOK=true;
 uint64_t symStarted=0;
-uint32_t symSeq=0,symPauseEpoch=0;
+uint32_t symSeq=0,symPauseEpoch=0,pushPauseEpoch=0;
 int symHttp=0;
 String symStatus="Noch kein Lebenszeichen";
 uint32_t inFlight=0,lastTestAccepted=0;
@@ -71,7 +71,7 @@ struct AudioStatus {
 };
 AudioStatus shared{};
 String csrf,apName,bootId;
-bool nvsOK=false,storageFault=false,dirty=false,apOn=false,wasConnected=false,restarting=false,bootLoaded=false;
+bool nvsOK=false,storageFault=false,dirty=false,apOn=false,wasConnected=false,restarting=false,bootLoaded=false,autoAPUsed=false;
 uint64_t disconnectedSince=0;
 uint64_t apUntil=0,rebootAt=0,nextWifi=0,nextSend=0,lastPrint=0,buttonDown=0,nextStore=0;
 bool buttonHandled=false;
@@ -161,7 +161,7 @@ void audioTask(void*){
    st.hit=false;
    // Reinitialize persistently failing input; never infer quiet from missing data.
    if(st.initialized && hs.reinit && t>=nextInit){
-    if(!mic.end()){Serial.println("I2S-Abbau fehlgeschlagen; Neustart.");ESP.restart();}
+    if(!mic.end()){Serial.println("I2S-Abbau fehlgeschlagen; gesicherter Wiederanlauf.");st.beat=0;publish(st);vTaskSuspend(nullptr);}
     st.initialized=false;nextInit=t+1000;
    }
    st.active=alarm.isActive();st.count=alarm.count();st.qualifyingMs=alarm.elapsed(t);publish(st);vTaskDelay(pdMS_TO_TICKS(20));continue;
@@ -216,10 +216,15 @@ bool saveSymConfig(const hm::SymConfig& c){
  hm::SymConfig check{};
  return nvs.getBytes("scfg",&check,sizeof check)==sizeof check&&memcmp(&c,&check,sizeof c)==0;
 }
+void flagSymJournalFault(){
+ symJournalOK=false;
+ // A rare journal error must not disappear merely because of a soft reboot.
+ if(nvsOK)nvs.putBool("sjbad",true);
+}
 bool saveSymJournal(){
- if(!symJournalOK||!nvsOK||nvs.putBytes("sjournal",&symJournal,sizeof symJournal)!=sizeof symJournal){symJournalOK=false;return false;}
+ if(!symJournalOK||!nvsOK||nvs.putBytes("sjournal",&symJournal,sizeof symJournal)!=sizeof symJournal){flagSymJournalFault();return false;}
  hm::SymJournal check{};
- if(nvs.getBytes("sjournal",&check,sizeof check)!=sizeof check||memcmp(&symJournal,&check,sizeof check)!=0){symJournalOK=false;return false;}
+ if(nvs.getBytes("sjournal",&check,sizeof check)!=sizeof check||memcmp(&symJournal,&check,sizeof check)!=0){flagSymJournalFault();return false;}
  return true;
 }
 bool saveConfig(const hm::DeviceConfig& c){
@@ -240,6 +245,7 @@ bool addNotice(hm::Kind kind,uint32_t tm){
  if(kind==hm::PUSH_ALARM){
   if(!outbox.incidentActive){
    repeatDue=0;
+   if(!backoffServer)nextSend=std::min(nextSend,ms()+2000);
    // Persistent cumulative alarm count for the independent Symcon path.
    // No flash write for heartbeats. Keep a failed Pushover queue independent.
    if(symCfg.enabled){symJournal.alarm(tm);saveSymJournal();}
@@ -259,7 +265,7 @@ void drainNotices(){
  while(notices&&xQueueReceive(notices,&n,0)==pdTRUE)addNotice(n.kind,n.epoch);
  uint32_t drops=queueDrops.exchange(0);
  if(drops){
-  outbox.lose(drops);dirty=true;
+  outbox.lose(drops);dirty=true;if(symCfg.enabled)flagSymJournalFault();
   // Normally the queue is drained long before full. If an event was dropped,
   // keep the most recent incident state and record the lost event count.
   if(cfg.armed&&latestIncident.load()!=bool(outbox.incidentActive)){
@@ -273,7 +279,9 @@ void drainNotices(){
 }
 void loadState(){
  nvsOK=nvs.begin("heizomat",false);
- if(nvsOK)symPauseEpoch=nvs.getUInt("scpause",0);
+ if(nvsOK){symPauseEpoch=nvs.getUInt("scpause",0);pushPauseEpoch=nvs.getUInt("ppause",0);if(nvs.getBool("sjbad",false))symJournalOK=false;}
+ // Preserve the alternative reporting channel during a watchdog quarantine.
+ if(pushPauseEpoch)deliveryDegraded=hm::scPauseActive(pushPauseEpoch,epoch(),ms());
  if(nvsOK&&nvs.isKey("scfg")){
   hm::SymConfig c{};
   if(nvs.getBytesLength("scfg")==sizeof c&&nvs.getBytes("scfg",&c,sizeof c)==sizeof c&&hm::scValid(c))symCfg=c;
@@ -344,7 +352,7 @@ PushResult performPush(const hm::Notice& n){
  PushResult r;r.id=n.id;
  WiFiClientSecure tls;
  tls.setCACert(HM_ROOTS);tls.setHandshakeTimeout(5);
- HTTPClient http;http.setReuse(false);http.setConnectTimeout(5000);http.setTimeout(5000);
+ HTTPClient http;http.setReuse(false);http.setConnectTimeout(5000);http.setTimeout(5000);http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
  const char* headers[]={"Retry-After"};http.collectHeaders(headers,1);
  if(!http.begin(tls,"https://api.pushover.net/1/messages.json")){r.code=-1001;return r;}
  String msg=String(noticeText(n.kind))+" [ID "+String(n.id)+"]";
@@ -415,7 +423,7 @@ hm::SymState symSnapshot(){
  s.armed=cfg.armed;s.alarm=cfg.armed&&(a.active||outbox.incidentActive||latestIncident.load());
  s.candidate=cfg.armed&&!s.alarm&&(a.qualifyingMs>0||a.count>0);
  s.audio=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- s.storage=nvsOK&&!storageFault&&queueWritable&&!dirty;
+ s.storage=nvsOK&&!storageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle;
  s.pushOK=!deliveryDegraded&&pushHandle&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
 }
@@ -480,18 +488,28 @@ void sendOne(){
   if(t-symStarted>60000){
    // A hung optional channel must not create a fast restart loop that prevents
    // the five-minute alarm qualification. Persist a 15-minute quarantine.
-   uint32_t now=epoch();symPauseEpoch=now?now+900:1;
+   symPauseEpoch=hm::netPauseDeadline(epoch());
    if(nvsOK)nvs.putUInt("scpause",symPauseEpoch);
    symStatus="Symcon-Netzwerk-Task haengt; Wiederanlauf mit Symcon-Pause";saveOutbox();ESP.restart();
   }
   return;
  }
  if(inFlight){
-  if(t-pushStarted>60000){pushStatus="Versand-Task haengt; sicherer Wiederanlauf";saveOutbox();ESP.restart();}
+  if(t-pushStarted>60000){
+   // A hung push worker must not restart every 60 s and prevent the
+   // five-minute acoustic qualification. Pause only the failing channel.
+   pushPauseEpoch=hm::netPauseDeadline(epoch());
+   if(nvsOK)nvs.putUInt("ppause",pushPauseEpoch);
+   pushStatus="Pushover-Netzwerk-Task haengt; Wiederanlauf mit Pushover-Pause";saveOutbox();ESP.restart();
+  }
   return;
  }
  if(restarting||otaStarted)return;
- if(outbox.count&&!(dirty&&!storageFault)&&t>=nextSend){
+ bool pushPaused=hm::scPauseActive(pushPauseEpoch,epoch(),t);
+ if(pushPaused){deliveryDegraded=true;pushStatus="Pushover nach Netzwerkhaenger pausiert; Symcon bleibt verfuegbar";}
+ if(!pushPaused&&pushPauseEpoch){pushPauseEpoch=0;if(nvsOK&&nvs.isKey("ppause"))nvs.remove("ppause");}
+ if(!pushPaused&&outbox.count&&!(dirty&&!storageFault)&&t>=nextSend){
+  if(outbox.promoteAlarm(inFlight)){dirty=true;saveOutbox();}
   if(!pushHandle){pushStatus="Versand-Task nicht verfuegbar";return;}
   if(WiFi.status()!=WL_CONNECTED){pushStatus="WLAN fehlt; Nachrichten bleiben gespeichert";return;}
   if(!epoch()){pushStatus="Warte auf gueltige Uhrzeit (NTP)";return;}
@@ -762,7 +780,7 @@ void symconSave(){
  web.sendHeader("Location","/");web.send(303,"text/plain","Symcon gespeichert. Kein Neustart.");
 }
 void saveRoute(){
- if(!mutation())return;hm::DeviceConfig c=cfg;double x;uint32_t v;
+ if(!mutation())return;if(otaStarted){web.send(409,"text/plain","Firmwareupdate laeuft.");return;}hm::DeviceConfig c=cfg;double x;uint32_t v;
  if(!copyField("ssid",c.ssid,false)||!copyField("wifi",c.wifi,true)||!copyField("user",c.user,true)||!copyField("token",c.token,true)){badConfig();return;}
  if((c.user[0]&&!hm::keyValid(c.user))||(c.token[0]&&!hm::keyValid(c.token))){badConfig();return;}
  if(!num("freq",200,7500,x)){badConfig();return;}c.tone.frequency=x;
@@ -781,7 +799,7 @@ void saveRoute(){
  c.alarm.useTime=web.hasArg("usetime");c.alarm.useCount=web.hasArg("usecount");
  c.confirmPin=web.hasArg("pinok");c.armed=web.hasArg("armed");
  AudioStatus a=snapshot();
- if(c.armed&&(!a.healthy||!a.lastGood||ms()-a.lastGood>1000||a.calibrating||calRequest.load()!=0||a.active||storageFault||!pushHandle||!supervisorHandle)){web.send(409,"text/plain","Geraet unscharf und Audio intakt halten, Testalarm vorher abklingen lassen.");return;}
+ if(c.armed&&(!a.healthy||!a.lastGood||ms()-a.lastGood>1000||a.calibrating||calRequest.load()!=0||a.active||a.hit||a.qualifyingMs||a.count||latestIncident.load()||outbox.incidentActive||storageFault||!pushHandle||!supervisorHandle)){web.send(409,"text/plain","Geraet unscharf und Audio intakt halten, Testalarm vorher abklingen lassen.");return;}
  if(!hm::valid(c)){badConfig();return;}
  bool keysChanged=strcmp(c.user,cfg.user)||strcmp(c.token,cfg.token)||strcmp(c.ssid,cfg.ssid)||strcmp(c.wifi,cfg.wifi);
  bool toneChanged=c.tone.frequency!=cfg.tone.frequency||c.tone.tolerance!=cfg.tone.tolerance||c.tone.minRms!=cfg.tone.minRms||c.tone.minFraction!=cfg.tone.minFraction||c.tone.minFrames!=cfg.tone.minFrames||c.tone.maxFrames!=cfg.tone.maxFrames||c.tone.offFrames!=cfg.tone.offFrames||c.tone.useHalfFrequency!=cfg.tone.useHalfFrequency||c.alarm.minInterval!=cfg.alarm.minInterval;
@@ -829,9 +847,9 @@ void manageWifi(){
   // Retry quickly after a genuine outage, but never bypass API Retry-After or 4xx backoff.
   if(!backoffServer&&deliveryDegraded)nextSend=std::min(nextSend,t+2000);
   configTime(0,0,"pool.ntp.org","time.cloudflare.com");Serial.printf("LAN-Adresse: %s\n",WiFi.localIP().toString().c_str());}
- if(connected)disconnectedSince=0;
+ if(connected){disconnectedSince=0;autoAPUsed=false;}
  else {if(!disconnectedSince)disconnectedSince=t?t:1;
-  if(!apOn&&t>=disconnectedSince&&t-disconnectedSince>=60000)startAP();}
+  if(!apOn&&!autoAPUsed&&t>=disconnectedSince&&t-disconnectedSince>=60000){autoAPUsed=true;startAP();}}
  wasConnected=connected;
  if(!connected&&cfg.ssid[0]&&t>=nextWifi){WiFi.begin(cfg.ssid,cfg.wifi);nextWifi=t+30000;}
 }
@@ -910,7 +928,7 @@ void setup(){
  if(xTaskCreatePinnedToCore(audioTask,"hm_audio",12288,nullptr,3,&audioHandle,1)!=pdPASS){audioHandle=nullptr;storageFault=true;if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}}
  WiFi.setAutoReconnect(true);
  if(cfg.ssid[0]){WiFi.begin(cfg.ssid,cfg.wifi);nextWifi=ms()+30000;}
- if(!cfg.ssid[0])startAP();
+ if(!cfg.ssid[0]){autoAPUsed=true;startAP();}
  web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,statusRoute);web.on("/report",HTTP_GET,[]{if(auth()){web.sendHeader("Cache-Control","no-store");web.send(200,"text/plain; charset=utf-8",report());}});
  web.on("/setup-ap",HTTP_POST,[]{if(!mutation())return;startAP();web.send(apOn?200:503,"text/plain",apOn?"Einrichtungs-WLAN aktiv (15 Minuten).":"Einrichtungs-WLAN konnte nicht gestartet werden.");});
  web.on("/ota",HTTP_POST,otaFinish,otaUpload);web.on("/update-health",HTTP_GET,updateHealthRoute);

@@ -1,13 +1,13 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC2**, Symcon-Modul 0.2 Build 2. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC3**, Symcon-Modul 0.2 Build 3. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## Installation in IP-Symcon
 
 1. Im Modul-Control die GitHub-Adresse `https://github.com/johannes-veit/Heizomat-St-rung` (Branch `main`) hinzufügen.
 2. Instanz **JVHeizomat** anlegen. Der native Empfänger registriert `/hook/jvheizomat` und erzeugt automatisch einen individuellen Schlüssel in einem internen Attribut. Bestehende fremde WebHooks werden nicht überschrieben; nur eine Instanz betreiben.
 3. In der Instanz den eigenen WebFront-Konfigurator für Push auswählen, übernehmen, Test-Push auslösen. Zugeordnete Mobilgeräte müssen korrekt eingerichtet sein.
-4. **Kopplungscode anzeigen**. Der Code enthält die aus Symcon Connect abgeleitete HTTPS-Adresse und den geheimen HMAC-Schlüssel. Nicht veröffentlichen. Im lokalen Webinterface der Firmware ab 0.2.5-RC2 unter „IP-Symcon Connect“ in das Passwortfeld „Kopplungscode aus JVHeizomat“ einfügen und speichern. Die Verbindung wird automatisch aktiviert. Alternativ sind URL und Schlüssel einzeln konfigurierbar.
+4. **Kopplungscode anzeigen**. Der Code enthält die aus Symcon Connect abgeleitete HTTPS-Adresse und den geheimen HMAC-Schlüssel. Nicht veröffentlichen. Im lokalen Webinterface der Firmware ab 0.2.5-RC3 unter „IP-Symcon Connect“ in das Passwortfeld „Kopplungscode aus JVHeizomat“ einfügen und speichern. Die Verbindung wird automatisch aktiviert. Alternativ sind URL und Schlüssel einzeln konfigurierbar.
 5. Die Variable **Heizomat** in die gewünschte Visualisierung übernehmen. Keine Diagnosevariablen verlinken; diese sind standardmäßig ausgeblendet und im Objektbaum verfügbar (versteckte Objekte einblenden).
 
 | Anzeige | Bedingung |
@@ -20,13 +20,13 @@ Bei gleichzeitigem Kommunikationsausfall zeigt die Kachel gelb; letzter Alarmzus
 
 ## Datenweg und Alarm
 
-Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; Symcon verwendet separat den ausgewählten WebFront-Empfänger. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, nach 180 s ohne gültigen neuen Zustand offline. Wiederholte Telegramme verlängern Online-Status nicht.
+Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; ein festhängender Netzwerkkanal wird nach dem kontrollierten Neustart separat bis zu 15 Minuten pausiert, um wiederholte Neustarts und Verlust der Zeitqualifikation zu vermeiden. Echte Alarme haben Vorrang vor Testmeldungen. Ein dauerhaft fehlerhaftes Journal wird als Überwachungsstörung angezeigt; Symcon verwendet separat den ausgewählten WebFront-Empfänger. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, nach 180 s ohne gültigen neuen Zustand offline. Wiederholte Telegramme verlängern Online-Status nicht. Verspätete Telegramme zählen nur bis zur Frist ab dem signierten Aufnahmezeitpunkt, nicht ab Eingang. Ein langsamer Push hält keine Empfangssperre; sein Ergebnis wird nur dem reservierten Ereignis zugeordnet. Bestätigte, vor dem Erst-Push beendete Alarme werden nachgemeldet.
 
 Standardmäßig 5 Minuten wiederkehrendes passendes Piepen zur ersten Meldung. Zwei weitere Meldungen im Abstand von 5 Minuten, Meldung 4–10 alle 30 Minuten, ab Meldung 11 unbegrenzt alle 60 Minuten bis zum Alarmende. Symcon übernimmt den bereits bestätigten Alarm direkt. Ein lokal gespeicherter Ereigniszähler ermöglicht begrenzte Nachmeldung; keine garantierte Handy-Zustellung.
 
 ## Firmware
 
-Gemeinsamer Quellstand: `libs/firmware/HeizomatMonitor/`. Keine persönlichen WLAN-Daten, Schlüssel, IP-Adressen oder individuell gebundenen Installer in Git. Ein optionaler personenbezogener USB-Installer wird separat ausgeliefert. Die Firmware kann nach dem Erstupdate im vertrauenswürdigen lokalen WLAN über die integrierte Oberfläche per OTA aktualisiert werden (nur App-BIN; kein merged/bootloader/partitions-Image). Bootloader und Partitionslayout bleiben unverändert. Keine automatische Fernaktualisierung und kein garantiertes Rollback bei nicht startender Firmware.
+Gemeinsamer Quellstand: `libs/firmware/HeizomatMonitor/`. Keine persönlichen WLAN-Daten, Schlüssel, IP-Adressen oder individuell gebundenen Installer in Git. Ein personenbezogener USB-Installer wird separat ausgeliefert. Er prüft alte App, Partitionen und Zielgerät und legt vor dem Flashen eine verifizierte App0-Sicherung an, ohne NVS auszulesen. Keine automatische Rückstufung. Die Firmware kann nach dem Erstupdate im vertrauenswürdigen lokalen WLAN über die integrierte Oberfläche per OTA aktualisiert werden (nur App-BIN; kein merged/bootloader/partitions-Image). Bootloader und Partitionslayout bleiben unverändert. Keine automatische Fernaktualisierung und kein garantiertes Rollback bei nicht startender Firmware.
 
 Reproduzierbarer Build mit Arduino CLI 1.6.1, ESP32 Core 3.3.7:
 
@@ -36,10 +36,10 @@ arduino-cli core install esp32:esp32@3.3.7 --additional-urls https://espressif.g
 arduino-cli compile --fqbn 'esp32:esp32:esp32s3:FlashSize=8M,PartitionScheme=default_8MB,USBMode=hwcdc,CDCOnBoot=cdc,PSRAM=disabled,FlashMode=qio' --output-dir out libs/firmware/HeizomatMonitor
 ```
 
-Der lokale RC2-Build benötigt 1.177.433 Bytes Programm-Speicher (35 % eines 3.342.336-Byte-OTA-Slots), 50.212 Bytes statischen RAM. Die 8-MiB-Partitionstabelle blieb unverändert. Die App-BIN enthält 1.177.584 Bytes.
+Der lokale RC2-Build benötigt 1.178.421 Bytes Programm-Speicher (35 % eines 3.342.336-Byte-OTA-Slots), 50.212 Bytes statischen RAM. Die 8-MiB-Partitionstabelle blieb unverändert. Die App-BIN enthält 1.178.576 Bytes.
 
 ## Tests
 
-`tests/`: C++ Host- und Langzeitsimulationen, Browser-Status-/OTA-Tests, PHP-Protokoll- und Kachel-Tests. Der Firmware-Build, C++- und Browser-Tests wurden lokal ausgeführt. PHP-/Symcon-Laufzeit und die tatsächliche Kommunikation mit Hardware und Mobilgeräten müssen separat geprüft werden. Der CI-Workflow prüft den öffentlichen Quellstand; er flasht kein Gerät automatisch.
+`tests/`: C++ Host- und Langzeitsimulationen, Browser-Status-/OTA-Tests, PHP-Protokoll-, Kachel- und Modul-Lebenszyklus-Tests mit SDK-Testdouble. Der Firmware-Build, C++- und Browser-Tests wurden lokal ausgeführt. PHP-/Symcon-Laufzeit und die tatsächliche Kommunikation mit Hardware und Mobilgeräten müssen separat geprüft werden. Der CI-Workflow prüft den öffentlichen Quellstand; er flasht kein Gerät automatisch.
 
 Dokumentation: [Symcon WebHook SDK](https://www.symcon.de/de/service/dokumentation/entwicklerbereich/sdk-tools/sdk-php/module/registerhook/), [Webinhalt](https://www.symcon.de/de/service/dokumentation/entwicklerbereich/sdk-tools/sdk-php/darstellungen/webinhalt/).

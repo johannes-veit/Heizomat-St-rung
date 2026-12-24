@@ -17,6 +17,7 @@ class JVHeizomat extends IPSModuleStrict
         $this->RegisterAttributeString('Secret','');
         $this->RegisterAttributeString('State','');
         $this->RegisterAttributeBoolean('HookReady',false);
+        $this->RegisterAttributeInteger('HookRetryAt',0);
         $this->RegisterVariableString('Tile','Heizomat',['PRESENTATION'=>VARIABLE_PRESENTATION_WEB_CONTENT,'HTML_TYPE'=>0,'PADDING'=>true],0);
         if ($this->RegisterVariableString('Status','Diagnose: Status',[],10)) IPS_SetHidden($this->GetIDForIdent('Status'),true);
         if ($this->RegisterVariableBoolean('Online','Diagnose: Online',[],20)) IPS_SetHidden($this->GetIDForIdent('Online'),true);
@@ -75,6 +76,7 @@ class JVHeizomat extends IPSModuleStrict
             $ok=false;
         }
         $this->WriteAttributeBoolean('HookReady',$ok);
+        $this->WriteAttributeInteger('HookRetryAt',$ok?0:time()+30);
         $this->SetStatus($ok?102:201);
     }
 
@@ -111,12 +113,17 @@ class JVHeizomat extends IPSModuleStrict
         $online=$ready && $s['lastSeen']>0 && !jvhOffline($s,$now,$timeout);
         $html=jvhTile($s,$now,$timeout,$ready);
         if($this->GetValue('Tile')!==$html)$this->SetValue('Tile',$html);
-        $this->SetValue('Status',$ready?jvhStatus($s,$now,$timeout):'Empfänger nicht aktiv – Hook prüfen');
-        $this->SetValue('Online',$online);
+        $this->JvhSetChanged('Status',$ready?jvhStatus($s,$now,$timeout):'Empfänger nicht aktiv – Hook prüfen');
+        $this->JvhSetChanged('Online',$online);
         foreach (['Alarm'=>'alarm','Armed'=>'armed','Audio'=>'audio','Storage'=>'storage','Pushover'=>'pushOK',
             'Firmware'=>'fw','LastSeen'=>'lastSeen','AlarmCount'=>'counter','LastAlarm'=>'lastAlarm',
             'StackPushCount'=>'remotePushCount','SymconPushCount'=>'count','PushStatus'=>'pushResult'] as $id=>$key)
-            $this->SetValue($id,$s[$key]);
+            $this->JvhSetChanged($id,$s[$key]);
+    }
+
+    private function JvhSetChanged(string $ident, $value): void
+    {
+        if($this->GetValue($ident)!==$value)$this->SetValue($ident,$value);
     }
 
     private function Unknown(): void
@@ -153,7 +160,7 @@ class JVHeizomat extends IPSModuleStrict
         if (!IPS_SemaphoreEnter($this->LockName(),1000)) {$this->Reply(503,['error'=>'busy']);return;}
         try {
             $s=$this->ReadState();
-            $result=jvhApply($s,$decoded,$now);
+            $result=jvhApply($s,$decoded,$now,$this->TimeoutSeconds());
             if($result==='stale'){$this->Reply(409,['error'=>'stale']);return;}
             if($result==='new')$this->SaveState($s);
             $this->Paint($s,$now);
@@ -178,35 +185,49 @@ class JVHeizomat extends IPSModuleStrict
     private function SendPush(string $title,string $message): bool
     {
         $target=$this->ReadPropertyInteger('PushTarget');
-        if($target<=0||!isset($this->PushTargets()[$target]))return false;
-        try {return WFC_PushNotification($target,$title,$message,'alarm',$this->GetIDForIdent('Tile'))===true;}
+        if($target<=0)return false;
+        try {if(!isset($this->PushTargets()[$target]))return false;return WFC_PushNotification($target,$title,$message,'alarm',$this->GetIDForIdent('Tile'))===true;}
         catch(Throwable $e){return false;}
     }
 
     public function Tick(): void
     {
-        if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
+        $now=time();
+        // Create may run before WebHook Control is ready during kernel startup.
+        // Retry registration only when unavailable, and never steal a foreign path.
+        if(!$this->ReadAttributeBoolean('HookReady')&&$now>=$this->ReadAttributeInteger('HookRetryAt'))
+            $this->ActivateReceiver();
+        $this->Refresh();
+        $pushLock=$this->LockName().'_PUSH';
+        // At most one outbound push, while the independent receive lock can
+        // continue accepting new alarm/quiet/heartbeat states.
+        if(!IPS_SemaphoreEnter($pushLock,1))return;
         try {
-            $now=time();$s=$this->ReadState();
-            $this->Paint($s,$now);
-            if(!$this->ReadAttributeBoolean('HookReady'))return;
-            $job=jvhNextPush($s,$now,$this->TimeoutSeconds());
-            if($job!==null) {
-                // Reserve persisting the retry time before attempting the external call.
-                $s['retryAt']=$now+60;
+            if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
+            try {
+                $now=time();$s=$this->ReadState();
+                $job=jvhReserve($s,$now,$this->TimeoutSeconds());
+                if($job===null)return;
                 $this->SaveState($s);
-                $ok=$this->SendPush($job['title'],$job['text']);
-                jvhPushResult($s,$job,$ok,time());
+            } finally {IPS_SemaphoreLeave($this->LockName());}
+            $ok=$this->SendPush($job['title'],$job['text']);
+            if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
+            try {
+                $s=$this->ReadState();
+                jvhComplete($s,$job,$ok,time(),$this->TimeoutSeconds());
                 $this->SaveState($s);
                 $this->Paint($s,time());
-            }
+            } finally {IPS_SemaphoreLeave($this->LockName());}
         } catch(Throwable $e){$this->Unknown();}
-        finally{IPS_SemaphoreLeave($this->LockName());}
+        finally{IPS_SemaphoreLeave($pushLock);}
     }
 
     public function TestPush(): bool
     {
-        return $this->SendPush('Heizomat – Test','Test der Symcon-Störmeldung.');
+        $lock=$this->LockName().'_PUSH';
+        if(!IPS_SemaphoreEnter($lock,1))return false;
+        try{return $this->SendPush('Heizomat – Test','Test der Symcon-Störmeldung.');}
+        finally{IPS_SemaphoreLeave($lock);}
     }
 
     public function GetPairingCode(): string

@@ -46,8 +46,8 @@ int main(int argc,char**argv){
  assert(attempts>500&&attempts<750&&offline.stale(86400000));
  offline.reconnect(86400000);assert(offline.due(86405000,state,true));offline.start(86405000,state);offline.finish(86406000,true);assert(!offline.stale(86406000));
  SymFrame f;f.state=state;f.state.alarm=1;f.state.alarms=7;f.state.lastAlarm=1798000000;f.state.accepted=3;f.epoch=1798000060;f.seq=42;strcpy(f.boot,"0123456789abcdef");
- char payload[512];assert(scPayload(f,"0.2.5-RC2",payload,sizeof payload));
- char tiny[20];assert(!scPayload(f,"0.2.5-RC2",tiny,sizeof tiny));
+ char payload[512];assert(scPayload(f,"0.2.5-RC3",payload,sizeof payload));
+ char tiny[20];assert(!scPayload(f,"0.2.5-RC3",tiny,sizeof tiny));
  if(argc==2&&std::string(argv[1])=="payload"){puts(payload);return 0;}
  printf("PASS: Symcon URL / secret validation, ABI unchanged (cfg=%zu, queue=%zu, symcfg=%zu, journal=%zu), watchdog quarantine, state change, rate-limit and retry, 7 days %u heartbeats, 24h outage %u bounded attempts, reconnect; bounded exact JSON payload.\n",sizeof(DeviceConfig),sizeof(Outbox),sizeof(SymConfig),sizeof(SymJournal),sent,attempts);
 }
