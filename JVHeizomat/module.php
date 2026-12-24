@@ -8,6 +8,7 @@ class JVHeizomat extends IPSModuleStrict
     private const CONNECT = '{9486D575-BE8C-4ED8-B5B5-20930E26DE6F}';
     private const WEBHOOK = '{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}';
     private const PATH = '/hook/jvheizomat';
+    private const LCN_ALARM = '{F5B0CD30-B98C-4580-BD71-432F3018628F}';
 
     public function Create(): void
     {
@@ -141,7 +142,7 @@ class JVHeizomat extends IPSModuleStrict
         $stateFault=$this->ReadAttributeBoolean('StateFault');
         $ready=$this->ReadAttributeBoolean('HookReady')&&!$stateFault;
         $online=$ready && $s['lastSeen']>0 && !jvhOffline($s,$now,$timeout);
-        $localPushReady=$this->ValidPushTarget($this->ReadPropertyInteger('PushTarget'))&&!$s['pushError'];
+        $localPushReady=$this->ResolvePushTarget()>0&&!$s['pushError'];
         $html=jvhTile($s,$now,$timeout,$ready,$localPushReady);
         if($this->GetValue('Tile')!==$html)$this->SetValue('Tile',$html);
         $status=$stateFault?'Empfangszustand nicht sicher gespeichert':($ready?jvhStatus($s,$now,$timeout):'Empfänger nicht aktiv – Hook prüfen');
@@ -217,26 +218,58 @@ class JVHeizomat extends IPSModuleStrict
         if($target<=0)return false;
         try {
             if(!IPS_InstanceExists($target))return false;
-            $name=IPS_GetInstance($target)['ModuleInfo']['ModuleName']??'';
-            return (bool)(preg_match('/webfront/i',$name)&&preg_match('/config|konfig/i',$name));
+            $moduleID=IPS_GetInstance($target)['ModuleInfo']['ModuleID']??'';
+            if($moduleID==='')return false;
+            $module=IPS_GetModule($moduleID);
+            return strtoupper((string)($module['Prefix']??''))==='VISU';
         } catch(Throwable $e){return false;}
     }
 
     private function PushTargets(): array
     {
         $r=[];
-        foreach(IPS_GetInstanceList() as $id)
-            if($this->ValidPushTarget((int)$id)) {
-                try{$r[(int)$id]=IPS_GetName($id).' (#'.$id.')';}catch(Throwable $e){}
+        try {
+            // Same native module discovery as the existing LCN alarm module.
+            foreach(IPS_GetModuleListByType(6) as $moduleID) {
+                if(strtoupper((string)(IPS_GetModule($moduleID)['Prefix']??''))!=='VISU')continue;
+                foreach(IPS_GetInstanceListByModuleID($moduleID) as $id)
+                    if($this->ValidPushTarget((int)$id))
+                        $r[(int)$id]=IPS_GetName($id).' (#'.$id.')';
             }
+        } catch(Throwable $e){return [];}
+        ksort($r,SORT_NUMERIC);
         return $r;
+    }
+
+    private function ResolvePushTarget(): int
+    {
+        $selected=$this->ReadPropertyInteger('PushTarget');
+        if($selected>0)return $this->ValidPushTarget($selected)?$selected:0;
+        try {
+            // Reuse the already configured, enabled LCN alarm notification route.
+            // Read only: never edit another module or its notification recipients.
+            $configured=[];
+            foreach(IPS_GetInstanceListByModuleID(self::LCN_ALARM) as $id) {
+                if(IPS_GetProperty($id,'PushEnabled')!==true)continue;
+                $target=(int)IPS_GetProperty($id,'PushVisualizationID');
+                if($this->ValidPushTarget($target))$configured[$target]=true;
+            }
+            if(count($configured)===1)return (int)array_key_first($configured);
+            if(count($configured)>1)return 0;
+        } catch(Throwable $e){return 0;}
+        $targets=$this->PushTargets();
+        return count($targets)===1?(int)array_key_first($targets):0;
     }
 
     private function SendPush(int $target,string $title,string $message): bool
     {
         if(!$this->ValidPushTarget($target))return false;
-        try{return WFC_PushNotification($target,$title,$message,'alarm',$this->GetIDForIdent('Tile'))===true;}
-        catch(Throwable $e){return false;}
+        try {
+            // No navigation target: the notification must also work before the
+            // Heizomat tile is linked into the selected visualization.
+            $result=VISU_PostNotificationEx($target,$title,$message,'Alert','alarm',0);
+            return is_int($result)&&$result>0;
+        } catch(Throwable $e){return false;}
     }
 
     public function Tick(): void
@@ -258,18 +291,18 @@ class JVHeizomat extends IPSModuleStrict
                 $clockChanged=jvhNormalizeClock($s,$now);
                 $job=jvhReserve($s,$now,$this->TimeoutSeconds());
                 if($job===null){if($clockChanged)$this->SaveState($s);return;}
-                $target=$this->ReadPropertyInteger('PushTarget');
+                $target=$this->ResolvePushTarget();
                 $this->SaveState($s);
             } finally {IPS_SemaphoreLeave($this->LockName());}
             $ok=$this->SendPush($target,$job['title'],$job['text']);
             if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
             try {
                 $s=$this->ReadState();
-                if($target===$this->ReadPropertyInteger('PushTarget')) {
+                if($target===$this->ResolvePushTarget()) {
                     $s['pushError']=!$ok;
                     jvhComplete($s,$job,$ok,time(),$this->TimeoutSeconds());
                 } elseif($s['retryAt']===$job['reservedAt']) {
-                    // A push sent to the old WebFront must not acknowledge the
+                    // A push sent to the old visualization must not acknowledge the
                     // pending incident for a newly selected recipient.
                     $s['retryAt']=0;
                 }
@@ -285,11 +318,11 @@ class JVHeizomat extends IPSModuleStrict
         $lock=$this->LockName().'_PUSH';
         if(!IPS_SemaphoreEnter($lock,1))return false;
         try {
-            $target=$this->ReadPropertyInteger('PushTarget');
+            $target=$this->ResolvePushTarget();
             $ok=$this->SendPush($target,'Heizomat – Test','Test der Symcon-Störmeldung.');
             if(IPS_SemaphoreEnter($this->LockName(),1000)) {
                 try{
-                    if($target===$this->ReadPropertyInteger('PushTarget')) {
+                    if($target===$this->ResolvePushTarget()) {
                         $s=$this->ReadState();$s['pushError']=!$ok;
                         $s['pushResult']=$ok?'Symcon hat Test-Push-Auftrag angenommen':'Symcon Test-Push nicht bestaetigt';
                         $this->SaveState($s);$this->Paint($s,time());
@@ -316,12 +349,18 @@ class JVHeizomat extends IPSModuleStrict
 
     public function GetConfigurationForm(): string
     {
-        $targets=[['caption'=>'Bitte eigenen WebFront auswählen','value'=>0]];
-        foreach($this->PushTargets() as $id=>$name)$targets[]=['caption'=>$name,'value'=>$id];
+        $available=$this->PushTargets();
+        $auto=$this->ResolvePushTarget();
+        $selected=$this->ReadPropertyInteger('PushTarget');
+        $label=$auto>0?($available[$auto]??('Instanz #'.$auto)):'Keine eindeutige Kachelvisualisierung';
+        $targets=[['caption'=>'Automatisch (bestehende Symcon-App)','value'=>0]];
+        foreach($available as $id=>$name)$targets[]=['caption'=>$name,'value'=>$id];
+        if($selected>0&&!isset($available[$selected]))$targets[]=['caption'=>'Bisherige Auswahl nicht verfügbar (#'.$selected.')','value'=>$selected];
         return json_encode([
             'elements'=>[
                 ['type'=>'Label','caption'=>'Stack sendet über Symcon Connect. Keine VLAN-Freigabe erforderlich.'],
-                ['type'=>'Select','name'=>'PushTarget','caption'=>'Push-Empfänger (WebFront)','options'=>$targets],
+                ['type'=>'Label','caption'=>'Symcon-App Push-Ziel: '.$label],
+                ['type'=>'Select','name'=>'PushTarget','caption'=>'Push-Ziel (Automatisch empfohlen)','options'=>$targets],
                 ['type'=>'NumberSpinner','name'=>'OfflineSeconds','caption'=>'Verbindung unterbrochen nach (Sekunden)','minimum'=>120,'maximum'=>900],
                 ['type'=>'Label','caption'=>'Visualisierung: Nur Variable „Heizomat“ in die gewünschte Ansicht übernehmen. Diagnosevariablen nicht verlinken.'],
                 ['type'=>'Label','caption'=>'Kopplungscode privat halten; einmal in der lokalen Stack-Weboberfläche einfügen.']

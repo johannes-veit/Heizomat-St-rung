@@ -34,25 +34,35 @@ class IPSModuleStrict {
 function IPS_GetInstanceListByModuleID($id){
     if($id==='{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}')return [200];
     if($id==='{9486D575-BE8C-4ED8-B5B5-20930E26DE6F}')return [201];
+    if($id==='visu')return $GLOBALS['visus'];
+    if($id==='{F5B0CD30-B98C-4580-BD71-432F3018628F}')return $GLOBALS['alarmInstances'];
     return [100];
 }
-function IPS_GetProperty($id,$name){return json_encode($GLOBALS['hooks']);}
-function IPS_GetInstance($id){return ['ModuleInfo'=>['ModuleID'=>'mock','ModuleName'=>in_array($id,[300,301],true)?'WebFront Configurator':'Other']];}
+function IPS_GetProperty($id,$name){
+    if($id===200)return json_encode($GLOBALS['hooks']);
+    return $GLOBALS['alarmProps'][$id][$name]??null;
+}
+function IPS_GetModuleListByType($type){return ['visu','wfc'];}
+function IPS_GetModule($id){return ['Prefix'=>$id==='visu'?'VISU':($id==='wfc'?'WFC':'OTHER')];}
+function IPS_GetInstance($id){return ['ModuleInfo'=>['ModuleID'=>in_array($id,$GLOBALS['visus'],true)?'visu':($id===302?'wfc':'mock'),'ModuleName'=>'Mock']];}
 function IPS_GetInstanceList(){return [100,200,201,300,301];}
-function IPS_InstanceExists($id){return in_array($id,[100,200,201,300,301],true);}
-function IPS_GetName($id){return 'Test WebFront';}
+function IPS_InstanceExists($id){return in_array($id,array_merge([100,200,201,302],$GLOBALS['visus'],$GLOBALS['alarmInstances']),true);}
+function IPS_GetName($id){return 'Test Kachelvisualisierung';}
 function IPS_SetHidden($id,$hidden){}
 function CC_GetUrl($id){return 'https://test-123.ipmagic.de/';}
 function IPS_SemaphoreEnter($name,$ms){if(isset($GLOBALS['locks'][$name]))return false;$GLOBALS['locks'][$name]=true;return true;}
 function IPS_SemaphoreLeave($name){unset($GLOBALS['locks'][$name]);}
-function WFC_PushNotification($target,$title,$text,$sound,$id){
+function VISU_PostNotificationEx($target,$title,$text,$icon,$sound,$id){
+    ensure($id===0&&$icon==='Alert','notification independent of tile link');
+    $GLOBALS['lastTarget']=$target;
     // Prove the active receiver semaphore is released during a real push call.
     if(isset($GLOBALS['locks']['JVH_RX_100']))throw new RuntimeException('receiver locked while pushing');
     ++$GLOBALS['pushCalls'];
     if(isset($GLOBALS['duringPush']))($GLOBALS['duringPush'])();
-    return $GLOBALS['pushOK']??true;
+    return ($GLOBALS['pushOK']??true)?123:false;
 }
 function ensure($ok,$msg){if(!$ok)throw new RuntimeException($msg);}
+$GLOBALS['visus']=[300,301];$GLOBALS['alarmInstances']=[];$GLOBALS['alarmProps']=[];
 $GLOBALS['allowHook']=false;$GLOBALS['hooks']=[];$GLOBALS['locks']=[];$GLOBALS['pushCalls']=0;
 require __DIR__.'/../JVHeizomat/module.php';
 class TestableHeizomat extends JVHeizomat {
@@ -66,8 +76,21 @@ $secret=$m->attrs['Secret'];ensure(strlen($secret)===64,'generated once');
 $GLOBALS['allowHook']=true;$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===102&&$m->timers['Watchdog']===10000,'retry correct');
 ensure($m->attrs['Secret']===$secret&&str_starts_with($m->GetPairingCode(),'JVH1|https://test-123.ipmagic.de/hook/jvheizomat|'),'pairing unchanged');
+// Auto: no arbitrary routing when multiple visualizations exist.
+ensure(!$m->TestPush()&&$GLOBALS['pushCalls']===0,'ambiguous auto target blocked');
+$GLOBALS['visus']=[300];
+ensure($m->TestPush()&&$GLOBALS['lastTarget']===300,'unique VISU chosen automatically');
+$GLOBALS['visus']=[300,301];$GLOBALS['alarmInstances']=[400];
+$GLOBALS['alarmProps'][400]=['PushEnabled'=>true,'PushVisualizationID'=>301];
+ensure($m->TestPush()&&$GLOBALS['lastTarget']===301,'reuse existing LCN alarm visualization');
+$GLOBALS['alarmInstances']=[400,401];$GLOBALS['alarmProps'][401]=['PushEnabled'=>true,'PushVisualizationID'=>300];
+ensure(!$m->TestPush(),'conflicting existing notification routes blocked');
+$GLOBALS['alarmInstances']=[];$GLOBALS['alarmProps']=[];
+$m->props['PushTarget']=302;
+ensure(!$m->TestPush(),'legacy WFC not accepted as VISU');
 $m->props['PushTarget']=300;
-ensure($m->TestPush()&&$GLOBALS['pushCalls']===1,'target selected');
+ensure($m->TestPush()&&$GLOBALS['pushCalls']===3,'explicit VISU target selected');
+
 $n=time();$s=jvhDefault($n);$s['lastSeen']=$n;$s['alarm']=$s['armed']=$s['audio']=$s['storage']=$s['pushOK']=$s['journalOK']=true;$s['counter']=1;$s['lastAlarm']=$n;$s['due']=$n;$s['boot']='0123456789abcdef';$s['seq']=1;$s['ts']=$n;$s['sig']=str_repeat('a',64);
 $m->attrs['State']=json_encode($s);
 $GLOBALS['duringPush']=function()use($m){
@@ -88,6 +111,14 @@ $GLOBALS['duringPush']=function()use($m){$m->props['PushTarget']=301;};
 $m->Tick();unset($GLOBALS['duringPush']);
 $s=json_decode($m->attrs['State'],true);ensure($s['count']===0&&$s['retryAt']===0,'changed target preserves alarm');
 $m->Tick();$s=json_decode($m->attrs['State'],true);ensure($s['count']===1,'new target gets pending alarm');
+$s['count']=0;$s['due']=time();$s['retryAt']=0;$m->attrs['State']=json_encode($s);
+$m->props['PushTarget']=0;$GLOBALS['alarmInstances']=[400];$GLOBALS['alarmProps'][400]=['PushEnabled'=>true,'PushVisualizationID'=>300];
+$GLOBALS['duringPush']=function(){$GLOBALS['alarmProps'][400]['PushVisualizationID']=301;};
+$m->Tick();unset($GLOBALS['duringPush']);
+$s=json_decode($m->attrs['State'],true);ensure($s['count']===0&&$s['retryAt']===0,'auto route change preserves pending alarm');
+$m->Tick();$s=json_decode($m->attrs['State'],true);ensure($s['count']===1&&$GLOBALS['lastTarget']===301,'new automatic route receives pending alarm');
+$GLOBALS['alarmInstances']=[];$GLOBALS['alarmProps']=[];$m->props['PushTarget']=301;
+
 // Build 3 state migration must preserve alarm and secret.
 unset($s['faultGeneration'],$s['pushError']);$s['alarm']=false;$s['count']=0;$s['due']=0;$m->attrs['State']=json_encode($s);$m->ApplyChanges();
 ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->attrs['Secret']===$secret,'build 3 migration green with old pairing');
