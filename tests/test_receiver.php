@@ -131,3 +131,14 @@ $p['seq']=2;$p['ts']=$n+2699;$p['alarm']=0;
 jvhApply($s,incoming($p,$key,$n+2699),$n+2699,300,3699,true,true);
 ck(jvhNextPush($s,$n+2700,300,3700,false)===null&&$s['missed']===0,'quiet-only resolved alarm no retrospective push');
 echo "PASS: monotonic tolerance, recovery, configurable quiet hours, persistent and resolved events.\n";
+
+// A notification pending before the quiet interval must not be replayed
+// merely because it recovered during the interval.
+$s=jvhDefault($n);$p['seq']=1;$p['ts']=$n-1;$p['alarm']=1;$p['alarms']=1;$p['last_alarm']=$n-1;
+jvhApply($s,incoming($p,$key,$n-1),$n-1,300,999,false,false);
+$s['missed']=2;
+ck(jvhObserveQuiet($s)&&$s['missed']===0&&$s['alarmQuiet'],'quiet cancels stale retrospective notifications');
+$p['seq']=2;$p['ts']=$n+2699;$p['alarm']=0;
+jvhApply($s,incoming($p,$key,$n+2699),$n+2699,300,3699,true,false);
+ck(jvhNextPush($s,$n+2700,300,3700,false)===null,'alarm from before quiet resolved inside quiet is not pushed afterwards');
+echo "PASS: quiet does not accumulate retrospective notifications.\n";

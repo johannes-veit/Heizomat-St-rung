@@ -44,20 +44,21 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
             if (count($s['retired'])>64)array_shift($s['retired']);
         }
     }
+    if ($quiet)jvhObserveQuiet($s);
     $first=$s['lastSeen']===0;$oldAlarm=$s['alarm'];$oldFault=jvhFault($s);
     $increase=$first?0:max(0,$p['alarms']-$s['counter']);
     $counterReset=!$first&&$p['alarms']<$s['counter'];
     $newAlarm=(bool)$p['alarm'];
-    if ($increase>0&&!$eventQuiet) $s['missed']=min(1000000,$s['missed']+max(0,$increase-($newAlarm?1:0)));
+    if ($increase>0&&!$quiet&&!$eventQuiet) $s['missed']=min(1000000,$s['missed']+max(0,$increase-($newAlarm?1:0)));
     // A confirmed incident can end between two watchdog ticks or while the
     // external push service is unavailable. Never silently lose its first push.
-    if ($oldAlarm&&!$s['alarmQuiet']&&$s['count']===0&&(!$newAlarm||$increase>0))
+    if ($oldAlarm&&!$quiet&&!$s['alarmQuiet']&&$s['count']===0&&(!$newAlarm||$increase>0))
         $s['missed']=min(1000000,$s['missed']+1);
     if ($newAlarm&&(!$oldAlarm||$increase>0)) {
         $s['count']=0;$s['due']=$now;$s['retryAt']=0;$s['retryKind']='';
-        $s['alarmQuiet']=$quiet&&$eventQuiet;
+        $s['alarmQuiet']=$quiet;
     } elseif (!$newAlarm) {$s['count']=0;$s['due']=0;$s['alarmQuiet']=false;}
-    elseif (!$quiet) $s['alarmQuiet']=false;
+    else $s['alarmQuiet']=$quiet;
     $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=max($s['ts'],$p['ts']);$s['sig']=$sig;
     // Keep signed snapshot time for diagnostics/replay. Connectivity measures
     // a separate, local arrival clock. Only a new authenticated sequence resets it.
@@ -101,6 +102,16 @@ function jvhNormalizeReception(&$s,$mono) {
     $s['rxMono']=$mono;
     if ($s['retryKind']==='offline') {$s['retryAt']=0;$s['retryKind']='';}
     return true;
+}
+// Quiet hours are not a delivery queue for resolved incidents. Keep the
+// source event counter and last alarm for diagnostics, but do not replay a
+// missed/cleared alarm solely because a quiet interval has ended.
+function jvhObserveQuiet(&$s) {
+    $changed=false;
+    if ($s['missed']>0) {$s['missed']=0;$changed=true;}
+    if ($s['alarm']&&!$s['alarmQuiet']) {$s['alarmQuiet']=true;$changed=true;}
+    if ($s['retryKind']==='missed') {$s['retryAt']=0;$s['retryKind']='';$changed=true;}
+    return $changed;
 }
 function jvhQuietMinutes($value) {
     if (!is_string($value)||!preg_match('/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/D',$value))return null;

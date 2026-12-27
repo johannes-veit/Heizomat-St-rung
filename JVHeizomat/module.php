@@ -293,12 +293,13 @@ class JVHeizomat extends IPSModuleStrict
         return count($targets)===1?(int)array_key_first($targets):0;
     }
 
-    private function SendPush(int $target,string $title,string $message): bool
+    private function SendPush(int $target,string $title,string $message,bool $automatic=false): ?bool
     {
         if(!$this->ValidPushTarget($target))return false;
         try {
             // No navigation target: the notification must also work before the
             // Heizomat tile is linked into the selected visualization.
+            if($automatic&&$this->QuietAt($this->JvhWall()))return null;
             $result=VISU_PostNotificationEx($target,$title,$message,'Alert','alarm',0);
             return is_int($result)&&$result>0;
         } catch(Throwable $e){return false;}
@@ -322,8 +323,10 @@ class JVHeizomat extends IPSModuleStrict
                 $now=$this->JvhWall();$mono=$this->JvhMono();$s=$this->ReadState();
                 $clockChanged=jvhNormalizeClock($s,$now);
                 $rxChanged=jvhNormalizeReception($s,$mono);
-                $job=jvhReserve($s,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now));
-                if($job===null){if($clockChanged||$rxChanged)$this->SaveState($s);return;}
+                $quiet=$this->QuietAt($now);
+                $quietChanged=$quiet&&jvhObserveQuiet($s);
+                $job=jvhReserve($s,$now,$this->TimeoutSeconds(),$mono,$quiet);
+                if($job===null){if($clockChanged||$rxChanged||$quietChanged)$this->SaveState($s);return;}
                 $this->SaveState($s);
             } finally {IPS_SemaphoreLeave($this->LockName());}
             $target=$this->ResolvePushTarget();
@@ -346,11 +349,12 @@ class JVHeizomat extends IPSModuleStrict
                 }
                 return;
             }
-            $ok=$this->SendPush($target,$job['title'],$job['text']);
+            $ok=$this->SendPush($target,$job['title'],$job['text'],true);
             if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
             try {
                 $s=$this->ReadState();
-                if($target===$this->ResolvePushTarget()) {
+                if($ok===null) {jvhCancel($s,$job);jvhObserveQuiet($s);}
+                elseif($target===$this->ResolvePushTarget()) {
                     jvhComplete($s,$job,$ok,$this->JvhWall(),$this->TimeoutSeconds(),$this->JvhMono());
                 } elseif($s['retryAt']===$job['reservedAt']) {
                     // A push sent to the old visualization must not acknowledge the
@@ -370,7 +374,7 @@ class JVHeizomat extends IPSModuleStrict
         if(!IPS_SemaphoreEnter($lock,1))return false;
         try {
             $target=$this->ResolvePushTarget();
-            $ok=$this->SendPush($target,'Heizomat – Test','Test der Symcon-Störmeldung.');
+            $ok=$this->SendPush($target,'Heizomat – Test','Test der Symcon-Störmeldung.')===true;
             if(IPS_SemaphoreEnter($this->LockName(),1000)) {
                 try{
                     if($target===$this->ResolvePushTarget()) {
