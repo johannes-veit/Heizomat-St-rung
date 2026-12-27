@@ -150,7 +150,7 @@ ensure($m->status===201&&!$m->attrs['HookReady'],'foreign hook never replaced');
 ensure($m->attrs['Secret']===$secret,'configuration preserved');
 $GLOBALS['hooks']=[];$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===102&&$m->attrs['HookReady'],'recovers after conflict removed');
-$m->attrs['State']='bad JSON';$m->Tick();ensure($m->attrs['StateFault']&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'corrupt state fails visibly');
+$m->attrs['State']='bad JSON';$m->Tick();ensure($m->attrs['StateFault']&&str_contains($m->values['Tile'],'>Störung<'),'corrupt state fails visibly as technical fault');
 ensure(empty($GLOBALS['locks']),'all locks released');
 // Run the actual hook handler with an injected request and response, not a
 // separate implementation. Restore a valid on-disk state to test recovery.
@@ -233,4 +233,6 @@ $m->attrs['HookReady']=false;
 feed($m,$p,$n+2710,22710);
 $m->Tick();
 ensure($m->attrs['HookReady']&&str_contains($m->values['Tile'],'Keine Störung'),'authenticated POST repairs stale hook flag; tile clears');
+$m->attrs['HookReady']=false;$m->attrs['HookRetryAt']=$m->wall+30;$m->Tick();
+ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->values['Online'],'cached registration hint cannot override recent signed reception');
 echo "PASS: canonical offline after watchdog stall and quiet end; authenticated hook recovery.\n";

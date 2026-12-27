@@ -19,7 +19,7 @@ for($i=60;$i<=240;$i+=60)jvhObserveLink($s,$now+$i,300);
 ensure(jvhTile($s,$now+299,300)===$red,'Not prematurely offline');
 jvhObserveLink($s,$now+300,300);
 ensure(jvhTile($s,$now+300,300)===$yellow,'Confirmed timeout yellow even after prior alarm');
-ensure(jvhTile($s,$now,180,false)===$yellow,'Unavailable receiver yellow');
+ensure(jvhTile($s,$now,180,false)===$red,'Local receiver state fault red, not unproven offline');
 jvhResetLink($s);$s['linkLatched']=false;
 $s['alarm']=false;$s['audio']=false;
 ensure(jvhTile($s,$now,300)===$green,'Transient technical fault not red');

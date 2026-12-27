@@ -183,11 +183,13 @@ class JVHeizomat extends IPSModuleStrict
         $timeout=$this->TimeoutSeconds();
         $stateFault=$this->ReadAttributeBoolean('StateFault');
         $ready=$this->ReadAttributeBoolean('HookReady')&&!$stateFault;
-        $online=$ready && $s['lastSeen']>0 && !jvhDisplayOffline($s,$now,$timeout,$mono);
+        // The registration hint is not connection evidence. An authenticated
+        // reception (or a qualified absence of it) determines the connection.
+        $online=!$stateFault && $s['lastSeen']>0 && !jvhOffline($s,$now,$timeout,$mono);
         $localPushReady=($targetReady??($this->ResolvePushTarget()>0))&&!$s['pushError'];
-        $html=jvhTile($s,$now,$timeout,$ready,$localPushReady,$mono);
+        $html=jvhTile($s,$now,$timeout,!$stateFault,$localPushReady,$mono);
         if($this->GetValue('Tile')!==$html)$this->SetValue('Tile',$html);
-        $status=$stateFault?'Empfangszustand nicht sicher gespeichert':($ready?jvhStatus($s,$now,$timeout,$mono):'Empfänger nicht aktiv – Hook prüfen');
+        $status=$stateFault?'Empfangszustand nicht sicher gespeichert':jvhStatus($s,$now,$timeout,$mono).($ready?'':' | Hook-Registrierung prüfen');
         if($online&&!$s['alarm']&&!jvhFaultConfirmed($s,$now,$mono)&&!$localPushReady)$status='SYMCON PUSH NICHT BEREIT – Empfänger/Test prüfen';
         $this->JvhSetChanged('Status',$status);
         $this->JvhSetChanged('Online',$online);
@@ -225,7 +227,7 @@ class JVHeizomat extends IPSModuleStrict
     private function Unknown(): void
     {
         if(!$this->ReadAttributeBoolean('StateFault'))$this->WriteAttributeBoolean('StateFault',true);
-        $this->JvhSetChanged('Tile',jvhTile(jvhDefault(time()),time(),180,false));
+        $this->JvhSetChanged('Tile',jvhTile(jvhDefault(time()),time(),300,false));
         $this->JvhSetChanged('Status','Empfangszustand nicht verfügbar');
         $this->JvhSetChanged('Online',false);
         $this->JvhSetChanged('SymconPushReady',false);
@@ -352,7 +354,7 @@ class JVHeizomat extends IPSModuleStrict
                 try {
                     $s=$this->ReadState();$now=$this->JvhWall();$mono=$this->JvhMono();
                     if(!jvhCanSend($s,$job,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now))||
-                        ($job['kind']!=='offline'&&(!$this->ReadAttributeBoolean('HookReady')||$this->ReadAttributeBoolean('StateFault'))))
+                        ($job['kind']!=='offline'&&$this->ReadAttributeBoolean('StateFault')))
                         return null;
                     $evidence=jvhEvidence($s,$job,$now,$this->TimeoutSeconds(),$mono);
                 } finally {IPS_SemaphoreLeave($this->LockName());}
@@ -400,7 +402,7 @@ class JVHeizomat extends IPSModuleStrict
                 if($legacyRetry){$s['retryAt']=0;$s['retryKind']='';}
                 $job=jvhReserve($s,$now,$this->TimeoutSeconds(),$mono,$quiet);
                 if($job!==null&&($job['kind']==='alarm'||$job['kind']==='fault')&&
-                    (!$this->ReadAttributeBoolean('HookReady')||$this->ReadAttributeBoolean('StateFault'))) {
+                    $this->ReadAttributeBoolean('StateFault')) {
                     jvhCancel($s,$job);$job=null;
                 }
                 if($job===null){if($clockChanged||$rxChanged||$quietChanged||$legacyRetry)$this->SaveState($s);return;}
