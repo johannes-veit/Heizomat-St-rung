@@ -96,6 +96,12 @@ class SymSchedule {
   if(accepted){ok=true;lastOK=now;delay=10000;next=now+SC_HEARTBEAT_MS;blockedUntil=0;}
   else{next=now+delay;delay=delay>=SC_MAX_BACKOFF_MS/2?SC_MAX_BACKOFF_MS:delay*2;if(retrySec){blockedUntil=now+uint64_t(retrySec)*1000;if(next<blockedUntil)next=blockedUntil;}}
  }
+ // The shared TLS worker gives a due heartbeat a bounded slot even
+ // when the Pushover outbox has many notices. Never bypass server backoff.
+ bool overdueSlot(uint64_t now,const SymState& s,bool available){
+  return due(now,s,available)&&(!attempted||now-sentAt>=90000);
+ }
+ uint64_t waitMs(uint64_t now)const{uint64_t at=next>blockedUntil?next:blockedUntil;return at>now?at-now:0;}
  bool stale(uint64_t now)const{return !ok||now-lastOK>=180000;}
  uint64_t age(uint64_t now)const{return ok?now-lastOK:UINT64_MAX;}
  void reconnect(uint64_t now){if(next>now+SC_MIN_MS)next=now+SC_MIN_MS;}

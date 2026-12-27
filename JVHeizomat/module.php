@@ -24,6 +24,8 @@ class JVHeizomat extends IPSModuleStrict
         $this->RegisterAttributeBoolean('StateFault',false);
         $this->RegisterAttributeInteger('HookRetryAt',0);
         $this->RegisterAttributeInteger('HookControlID',0);
+        $this->RegisterAttributeInteger('HookRepairAt',0);
+        $this->RegisterAttributeString('LastHookResult','Noch kein POST empfangen');
         $this->RegisterVariableString('Tile','Heizomat',['PRESENTATION'=>VARIABLE_PRESENTATION_WEB_CONTENT,'HTML_TYPE'=>0,'PADDING'=>true],0);
         if ($this->RegisterVariableString('Status','Diagnose: Status',[],10)) IPS_SetHidden($this->GetIDForIdent('Status'),true);
         if ($this->RegisterVariableBoolean('Online','Diagnose: Online',[],20)) IPS_SetHidden($this->GetIDForIdent('Online'),true);
@@ -63,7 +65,7 @@ class JVHeizomat extends IPSModuleStrict
         $this->Refresh();
     }
 
-    private function ActivateReceiver(): void
+    private function ActivateReceiver(bool $repair=false): void
     {
         $lock='JVH_HOOK_REGISTRATION';
         if(!IPS_SemaphoreEnter($lock,1000))return;
@@ -88,11 +90,15 @@ class JVHeizomat extends IPSModuleStrict
                 // Native transient hooks may not be in the persistent Hooks property.
                 // Re-register when the control instance changes or registration failed.
                 $known=$this->ReadAttributeBoolean('HookReady')&&$this->ReadAttributeInteger('HookControlID')===$control;
-                $ok=$known||$own||$this->RegisterHook('jvheizomat');
+                $ok=$own||(!$repair&&$known)||$this->RegisterHook('jvheizomat');
+                // RegisterHook is transient; a failed refresh must not disable
+                // a still functioning existing native route. Actual requests
+                // prove liveness independently of this registration hint.
+                if($repair&&!$ok&&$known)$ok=true;
             } catch(Throwable $e){$ok=false;}
             $this->WriteAttributeBoolean('HookReady',$ok);
             $this->WriteAttributeInteger('HookControlID',$ok?$control:0);
-            $this->WriteAttributeInteger('HookRetryAt',time()+30);
+            $this->WriteAttributeInteger('HookRetryAt',$this->JvhWall()+30);
             $this->SetStatus($ok?102:201);
         } finally {IPS_SemaphoreLeave($lock);}
     }
@@ -122,6 +128,15 @@ class JVHeizomat extends IPSModuleStrict
             foreach(['rxAt','rxMono','lastGapSeconds','lastGapAt','maxGapSeconds','retryKind','alarmQuiet'] as $key)
                 if(!array_key_exists($key,$s))$s[$key]=$default[$key];
             $legacy=!array_key_exists('linkChecks',$s);
+            $oldLogic=($s['logicVersion']??0)!==8;
+            foreach(['logicVersion','lastAttemptAt','lastAttemptKind','lastAttemptResult','lastWatchdogAt','lastWatchdogMono','maxWatchdogGap'] as $key)
+                if(!array_key_exists($key,$s))$s[$key]=$default[$key];
+            if($oldLogic){
+                $s['logicVersion']=8;$s['rxMono']=0;$s['rxVerified']=false;
+                $s['retryAt']=0;$s['retryKind']='';
+                // Requalify once; no ghost episode from an incompatible clock.
+                $s['linkChecks']=0;$s['linkFirst']=0;$s['linkLast']=0;$s['linkLatched']=false;
+            }
             foreach(['linkChecks','linkFirst','linkLast','linkLatched','rxVerified','faultMask','faultFirst','faultLast','faultSampleAt','faultSamples','lastPushKind','lastPushAt','lastPushEvidence'] as $key)
                 if(!array_key_exists($key,$s))$s[$key]=$default[$key];
             if($legacy) {
@@ -133,7 +148,7 @@ class JVHeizomat extends IPSModuleStrict
             throw new RuntimeException('Empfangszustand beschädigt.');
         foreach($default as $key=>$v) if (gettype($s[$key])!==gettype($v))
             throw new RuntimeException('Empfangszustand beschädigt.');
-        foreach(['seq','ts','lastSeen','created','counter','lastAlarm','remotePushCount','count','due','missed','retryAt','faultGeneration','rxAt','rxMono','lastGapSeconds','lastGapAt','maxGapSeconds','linkChecks','linkFirst','linkLast','faultMask','faultFirst','faultLast','faultSampleAt','faultSamples','lastPushAt'] as $key)
+        foreach(['seq','ts','lastSeen','created','counter','lastAlarm','remotePushCount','count','due','missed','retryAt','faultGeneration','rxAt','rxMono','lastGapSeconds','lastGapAt','maxGapSeconds','linkChecks','linkFirst','linkLast','faultMask','faultFirst','faultLast','faultSampleAt','faultSamples','lastPushAt','lastAttemptAt','lastWatchdogAt','lastWatchdogMono','maxWatchdogGap'] as $key)
             if($s[$key]<0)throw new RuntimeException('Empfangszustand beschädigt.');
         if($s['linkChecks']>JVH_REQUIRED_CHECKS||$s['linkFirst']>$s['linkLast']||$s['faultMask']>31||$s['faultSamples']>6||$s['faultFirst']>$s['faultLast']||$s['faultSampleAt']>$s['faultLast'])
             throw new RuntimeException('Empfangszustand beschädigt.');
@@ -162,14 +177,14 @@ class JVHeizomat extends IPSModuleStrict
 
     private function LockName(): string {return 'JVH_RX_'.$this->InstanceID;}
 
-    private function Paint(array $s,int $now,?int $mono=null): void
+    private function Paint(array $s,int $now,?int $mono=null,?bool $targetReady=null): void
     {
         $mono=$mono??$this->JvhMono();
         $timeout=$this->TimeoutSeconds();
         $stateFault=$this->ReadAttributeBoolean('StateFault');
         $ready=$this->ReadAttributeBoolean('HookReady')&&!$stateFault;
         $online=$ready && $s['lastSeen']>0 && !jvhDisplayOffline($s,$now,$timeout,$mono);
-        $localPushReady=$this->ResolvePushTarget()>0&&!$s['pushError'];
+        $localPushReady=($targetReady??($this->ResolvePushTarget()>0))&&!$s['pushError'];
         $html=jvhTile($s,$now,$timeout,$ready,$localPushReady,$mono);
         if($this->GetValue('Tile')!==$html)$this->SetValue('Tile',$html);
         $status=$stateFault?'Empfangszustand nicht sicher gespeichert':($ready?jvhStatus($s,$now,$timeout,$mono):'Empfänger nicht aktiv – Hook prüfen');
@@ -194,9 +209,12 @@ class JVHeizomat extends IPSModuleStrict
             ' | Fehlende Lebenszeichen: '.$s['linkChecks'].'/'.JVH_REQUIRED_CHECKS.
             ' | Technische Prüfung: '.$s['faultSamples'].' Stichproben, '.jvhFaultText($s['faultMask']).
             ' | Historischer Journal-Zählerreset: '.($s['journalReset']?'JA':'nein').
+            ' | Watchdog: '.$format($s['lastWatchdogAt']).', max. Abstand '.$s['maxWatchdogGap'].' s'.
+            ' | Letzter WebHook: '.$this->ReadAttributeString('LastHookResult').
             ' | Ruhezeit: '.($this->QuietAt($now)?'AKTIV – automatische Symcon-Pushs pausiert':'inaktiv'));
-        $this->JvhSetChanged('NotificationDiagnostic',$s['lastPushKind']===''?'Noch kein automatischer Push seit Build 7':
-            $format($s['lastPushAt']).' | '.$s['lastPushKind'].' | '.$s['lastPushEvidence']);
+        $this->JvhSetChanged('NotificationDiagnostic',($s['lastPushKind']===''?'Noch kein automatischer Push seit Build 8':
+            $format($s['lastPushAt']).' | '.$s['lastPushKind'].' | '.$s['lastPushEvidence']).
+            ' | Letzter Versuch: '.$format($s['lastAttemptAt']).' '.$s['lastAttemptKind'].' '.$s['lastAttemptResult']);
     }
 
     private function JvhSetChanged(string $ident, $value): void
@@ -215,15 +233,21 @@ class JVHeizomat extends IPSModuleStrict
 
     private function Refresh(bool $observe=false): void
     {
+        // Resolve potentially slow Symcon APIs outside the receiver semaphore.
+        $targetReady=$this->ResolvePushTarget()>0;
         if (!IPS_SemaphoreEnter($this->LockName(),1000)) return;
         try {
             $s=$this->ReadState();$mono=$this->JvhMono();$now=$this->JvhWall();
             $changed=jvhNormalizeReception($s,$mono);
             // Only the watchdog adds a time-spaced sample, not repainting,
             // repeated ticks in the same second or incoming requests.
-            if($observe&&jvhObserveLink($s,$now,$this->TimeoutSeconds(),$mono))$changed=true;
+            if($observe){
+                jvhWatchdog($s,$now,$mono);
+                jvhObserveLink($s,$now,$this->TimeoutSeconds(),$mono);
+                $changed=true;
+            }
             if($changed)$this->SaveState($s);
-            $this->Paint($s,$now,$mono);
+            $this->Paint($s,$now,$mono,$targetReady);
         }
         catch(Throwable $e){$this->Unknown();}
         finally{IPS_SemaphoreLeave($this->LockName());}
@@ -245,22 +269,25 @@ class JVHeizomat extends IPSModuleStrict
     protected function ProcessHookData(): void
     {
         if (($_SERVER['REQUEST_METHOD']??'')!=='POST') {$this->JvhReply(405,['error'=>'method']);return;}
-        if (!$this->ReadAttributeBoolean('HookReady')) {$this->JvhReply(503,['error'=>'receiver']);return;}
         $body=$this->JvhReadHookBody();
         $now=$this->JvhWall();
         $decoded=jvhDecode($body,$this->ReadAttributeString('Secret'),$now);
-        if (!$decoded) {$this->JvhReply(403,['error'=>'authentication']);return;}
+        if (!$decoded) {$this->WriteAttributeString('LastHookResult','POST abgelehnt: Signatur, Format oder Zeitfenster');$this->JvhReply(403,['error'=>'authentication']);return;}
         if (!IPS_SemaphoreEnter($this->LockName(),1000)) {$this->JvhReply(503,['error'=>'busy']);return;}
         try {
-            if(!$this->ReadAttributeBoolean('HookReady')){$this->JvhReply(503,['error'=>'receiver']);return;}
             $s=$this->ReadState();
             $now=$this->JvhWall();$mono=$this->JvhMono();
             $eventTime=$decoded['frame']['last_alarm'];
             $result=jvhApply($s,$decoded,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now),$eventTime>0&&$this->QuietAt($eventTime));
-            if($result==='stale'){$this->JvhReply(409,['error'=>'stale']);return;}
+            if($result==='stale'){$this->WriteAttributeString('LastHookResult','POST abgelehnt: alte Sequenz/Boot');$this->JvhReply(409,['error'=>'stale']);return;}
             if($result==='new'||$this->ReadAttributeBoolean('StateFault'))$this->SaveState($s,true);
-            $this->Paint($s,$now,$mono);
+            if(!$this->ReadAttributeBoolean('HookReady')){
+                $this->WriteAttributeBoolean('HookReady',true);$this->SetStatus(102);
+            }
+            $this->WriteAttributeString('LastHookResult',$result==='new'?'Neues signiertes Lebenszeichen':'Wiederholung bestaetigt (kein neues Lebenszeichen)');
             $this->JvhReply(200,['ack'=>$decoded['ack']]);
+            // The watchdog paints from committed state within its next 10 s.
+            // No visualization discovery or variable fan-out in the HTTPS ACK path.
         } catch(Throwable $e) {
             $this->Unknown();$this->JvhReply(500,['error'=>'state']);
         } finally {IPS_SemaphoreLeave($this->LockName());}
@@ -345,6 +372,17 @@ class JVHeizomat extends IPSModuleStrict
         $hookCheck=$this->ReadAttributeInteger('HookRetryAt');
         if($now>=$hookCheck||$hookCheck>$now+30)$this->ActivateReceiver();
         $this->Refresh(true);
+        // Repair a lost transient registration even when the previous Boolean
+        // said ready. Never touch another instance's persistent hook.
+        if(IPS_SemaphoreEnter($this->LockName(),100)) {
+            try {
+                $s=$this->ReadState();
+                $repair=$s['lastSeen']>0&&jvhAge($s,$now,$this->JvhMono())>=120&&
+                    ($now>=$this->ReadAttributeInteger('HookRepairAt')||$this->ReadAttributeInteger('HookRepairAt')>$now+120);
+            } catch(Throwable $e){$repair=false;}
+            finally{IPS_SemaphoreLeave($this->LockName());}
+            if($repair){$this->WriteAttributeInteger('HookRepairAt',$now+120);$this->ActivateReceiver(true);}
+        }
         $pushLock=$this->LockName().'_PUSH';
         // At most one outbound push, while the independent receive lock can
         // continue accepting new alarm/quiet/heartbeat states.
@@ -371,14 +409,19 @@ class JVHeizomat extends IPSModuleStrict
             $target=$this->ResolvePushTarget();
             $evidence=null;
             $ok=$this->SendPush($target,$job['title'],$job['text'],$job,$evidence);
+            $currentTarget=$this->ResolvePushTarget();
             if(!IPS_SemaphoreEnter($this->LockName(),1000))return;
             try {
                 $s=$this->ReadState();
+                if($ok!==null){
+                    $s['lastAttemptAt']=$this->JvhWall();$s['lastAttemptKind']=$job['kind'];
+                    $s['lastAttemptResult']=$ok?'Symcon-Auftrag angenommen':($target>0?'Symcon-Auftrag nicht bestaetigt':'Kein eindeutiges Push-Ziel');
+                }
                 if($ok===true) {
                     $s['lastPushKind']=$job['kind'];$s['lastPushAt']=$this->JvhWall();$s['lastPushEvidence']=$evidence??'Versand bestätigt';
                 }
                 if($ok===null) {jvhCancel($s,$job);if($this->QuietAt($this->JvhWall()))jvhObserveQuiet($s);}
-                elseif($target===$this->ResolvePushTarget()) {
+                elseif($target===$currentTarget) {
                     jvhComplete($s,$job,$ok,$this->JvhWall(),$this->TimeoutSeconds(),$this->JvhMono());
                 } elseif($s['retryAt']===$job['reservedAt']) {
                     // A push sent to the old visualization must not acknowledge the
@@ -386,7 +429,7 @@ class JVHeizomat extends IPSModuleStrict
                     jvhCancel($s,$job);
                 }
                 $this->SaveState($s);
-                $this->Paint($s,$this->JvhWall());
+                $this->Paint($s,$this->JvhWall(),null,$currentTarget>0);
             } finally {IPS_SemaphoreLeave($this->LockName());}
         } catch(Throwable $e){$this->Refresh();}
         finally{IPS_SemaphoreLeave($pushLock);}

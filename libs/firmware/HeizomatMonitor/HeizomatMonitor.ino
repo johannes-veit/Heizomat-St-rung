@@ -1,4 +1,4 @@
-// HEIZOMAT MONITOR 0.2.5 RC3 - AtomS3U K125. Additional alarm only.
+// HEIZOMAT MONITOR 0.2.5 RC5 - AtomS3U K125. Additional alarm only.
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <WiFi.h>
@@ -22,7 +22,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC4";
+constexpr const char* VERSION="0.2.5-RC5";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -41,7 +41,8 @@ hm::SymConfig symCfg;
 hm::SymJournal symJournal;
 hm::SymSchedule symSchedule;
 bool symInFlight=false,symJournalOK=true,symConfigOK=true;
-uint64_t symStarted=0;
+uint64_t symStarted=0,lastClockRetry=0;
+uint32_t symAttempts=0,symAccepted=0;
 uint32_t symSeq=0,symPauseEpoch=0,pushPauseEpoch=0;
 int symHttp=0,symTlsError=0;
 String symStatus="Noch kein Lebenszeichen";
@@ -404,7 +405,10 @@ PushResult performSymcon(const hm::SymFrame& frame){
  r.code=http.POST(body);
  if(r.code<0){char detail[160];r.tlsError=tls.lastError(detail,sizeof detail);}
  long retry=http.header("Retry-After").toInt();if(retry>0)r.retrySec=uint32_t(std::min<long>(retry,3600));
- if(r.code>=400&&r.code<500&&r.code!=429)r.retrySec=std::max<uint32_t>(120,r.retrySec);
+ // A temporary timing/sequence rejection can heal quickly after NTP or
+ // the next snapshot. Respect an explicit Retry-After and 429 unchanged.
+ if(r.code==403||r.code==409)r.retrySec=std::max<uint32_t>(30,r.retrySec);
+ else if(r.code>=400&&r.code<500&&r.code!=429)r.retrySec=std::max<uint32_t>(120,r.retrySec);
  if(r.code==200&&http.getSize()<=2048){
   BoundedReply reply;int written=http.writeToStream(&reply);
   String expected=String("{\"ack\":\"")+ack+"\"}";
@@ -430,17 +434,19 @@ hm::SymState symSnapshot(){
  s.pushOK=!deliveryDegraded&&pushHandle&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
 }
-void trySymcon(uint64_t t){
- if(!symCfg.enabled||!symConfigOK||symInFlight||inFlight||restarting||otaStarted||!pushHandle||!epoch()||WiFi.status()!=WL_CONNECTED)return;
- if(hm::scPauseActive(symPauseEpoch,epoch(),t)){symStatus="Symcon nach Netzwerkhaenger voruebergehend pausiert; Pushover aktiv";return;}
- // Hold optional traffic near the five-minute alarm threshold. Pushover stays first.
- AudioStatus a=snapshot();
- if(cfg.armed&&cfg.alarm.useTime&&!a.active&&a.qualifyingMs&&uint64_t(cfg.alarm.duration)>a.qualifyingMs&&uint64_t(cfg.alarm.duration)-a.qualifyingMs<=15000)return;
+bool trySymcon(uint64_t t,bool overdueOnly=false){
+ if(!symCfg.enabled||!symConfigOK||symInFlight||inFlight||restarting||otaStarted||!pushHandle||!epoch()||WiFi.status()!=WL_CONNECTED)return false;
+ if(hm::scPauseActive(symPauseEpoch,epoch(),t)){symStatus="Symcon nach Netzwerkhaenger voruebergehend pausiert; Pushover aktiv";return false;}
+ // Clear an expired persisted quarantine; it must not reactivate next reboot.
+ if(symPauseEpoch){symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");}
  hm::SymState state=symSnapshot();
- if(!symSchedule.due(t,state,true))return;
+ if(overdueOnly?!symSchedule.overdueSlot(t,state,true):!symSchedule.due(t,state,true))return false;
+ // Acoustic qualification runs independently; don't suppress healthy
+ // heartbeats for an indefinitely fluctuating near-threshold candidate.
  NetJob job;job.sym=true;job.frame.state=state;job.frame.epoch=epoch();
  if(++symSeq==0)++symSeq;job.frame.seq=symSeq;bootId.toCharArray(job.frame.boot,sizeof job.frame.boot);
- if(xQueueSend(pushJobs,&job,0)==pdTRUE){symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";}
+ if(xQueueSend(pushJobs,&job,0)!=pdTRUE)return false;
+ symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";++symAttempts;return true;
 }
 void manageReminder(){
  uint64_t t=ms();
@@ -467,6 +473,10 @@ void sendOne(){
   if(r.sym){
    if(!symInFlight||r.id!=symSeq){symStatus="Interner Symcon-Queue-Konflikt";saveOutbox();ESP.restart();return;}
    symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
+   if(r.accepted)++symAccepted;
+   if((r.code==403||r.code==409)&&(!lastClockRetry||t-lastClockRetry>=120000)){
+    lastClockRetry=t?t:1;configTime(0,0,"pool.ntp.org","time.cloudflare.com");
+   }
    symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":"Symcon nicht bestaetigt; Wiederholung geplant";
   }else{
   if(inFlight!=r.id||!outbox.count||outbox.items[0].id!=r.id){
@@ -519,6 +529,10 @@ void sendOne(){
   if(!hm::keyValid(cfg.user)||!hm::keyValid(cfg.token))pushStatus="Pushover-Schluessel fehlen";
   else{
    hm::Notice n=outbox.items[0];
+   // A first acoustic alarm still has priority. Otherwise reserve an
+   // occasional overdue heartbeat slot rather than draining an arbitrary
+   // backlog first. Both channels still use a single bounded TLS worker.
+   if(n.kind!=hm::PUSH_ALARM&&trySymcon(t,true))return;
    if(!(n.kind==hm::PUSH_REMINDER&&restoredIncident&&t<uint64_t(cfg.alarm.clear)+2000)){
     NetJob job;job.notice=n;
     if(xQueueSend(pushJobs,&job,0)==pdTRUE){inFlight=n.id;pushStarted=t;pushStatus="HTTPS-Versand laeuft";}
@@ -636,7 +650,7 @@ String report(){
  s+="NTP gueltig: "+boolText(epoch()!=0)+" / Push konfiguriert: "+boolText(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token))+"\n";
  s+="Versand beeintraechtigt: "+boolText(deliveryDegraded)+"\n";
  s+="Symcon aktiviert: "+boolText(symCfg.enabled)+" / Konfiguration intakt: "+boolText(symConfigOK)+" / Journal intakt: "+boolText(symJournalOK)+"\n";
- if(symCfg.enabled){uint64_t age=symSchedule.age(t);s+="Symcon: "+symStatus+" / HTTP "+String(symHttp)+" / TLS Fehlercode "+String(symTlsError)+" / letzte Bestaetigung s: "+(age==UINT64_MAX?String("nie"):String(uint32_t(age/1000)))+" / Alarmzaehler "+String(symJournal.count)+"\n";}
+ if(symCfg.enabled){uint64_t age=symSchedule.age(t);s+="Symcon: "+symStatus+" / HTTP "+String(symHttp)+" / TLS Fehlercode "+String(symTlsError)+" / letzte Bestaetigung s: "+(age==UINT64_MAX?String("nie"):String(uint32_t(age/1000)))+" / Alarmzaehler "+String(symJournal.count)+"\n";s+="Symcon Versuche/Bestaetigungen: "+String(symAttempts)+"/"+String(symAccepted)+" / naechster Versuch in "+String(uint32_t(symSchedule.waitMs(t)/1000))+" s / Quarantaene: "+boolText(hm::scPauseActive(symPauseEpoch,epoch(),t))+"\n";}
 
  s+="Push: "+pushStatus+" / HTTP "+String(lastHttp)+" / zuletzt angenommen ID "+String(lastAccepted)+" / Warteschlange "+String(outbox.count)+" / verlorene Ereignisse "+String(outbox.lost)+"\n";
  s+="Gespeicherte Mikrofonstoerung: "+boolText(outbox.micFaultActive)+"\n";
@@ -779,7 +793,7 @@ void symconSave(){
  }else if(!copyField("url",c.url,true)||!copyField("secret",c.secret,true)||!hm::scValid(c)){badConfig();return;}
  if(!saveSymConfig(c)){symConfigOK=false;web.send(500,"text/plain","Symcon-Konfiguration nicht sicher gespeichert. Pushover unveraendert.");return;}
  // No reboot, no scharfschaltung changes, immutable config during worker use.
- symCfg=c;symConfigOK=true;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symHttp=0;symTlsError=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
+ symCfg=c;symConfigOK=true;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symAttempts=0;symAccepted=0;symHttp=0;symTlsError=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
  web.sendHeader("Location","/");web.send(303,"text/plain","Symcon gespeichert. Kein Neustart.");
 }
 void saveRoute(){

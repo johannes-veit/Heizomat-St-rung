@@ -166,6 +166,7 @@ ensure($m->Request('POST',$envelope)[0]===500&&$m->attrs['StateFault'],'persiste
 $m->failStateWrite=false;
 $r=$m->Request('POST',$envelope);
 ensure($r[0]===200&&$r[1]['ack']===hash_hmac('sha256','ack:'.$signature,$secret),'verified persistence and signed ACK');
+$m->Tick();
 ensure(!$m->attrs['StateFault']&&str_contains($m->values['Tile'],'Keine Störung'),'authenticated snapshot resolves transient state fault');
 $state=$m->attrs['State'];ensure($m->Request('POST',$envelope)[0]===200&&$m->attrs['State']===$state,'duplicate ACK without state refresh');
 ensure(empty($GLOBALS['locks']),'all handler locks released');
@@ -205,7 +206,7 @@ $GLOBALS['afterRx']=function()use($m,&$p,$start,$baseMono){
 };
 $m->wall=$start+300;$m->mono=$baseMono+300;$m->Tick();
 ensure(!isset($GLOBALS['afterRx'])&&$GLOBALS['pushCalls']===$before,'fresh webhook between reservation and send prevents push');
-ensure(str_contains($m->values['Tile'],'Keine Störung'),'recovered green');
+$m->Tick();ensure(str_contains($m->values['Tile'],'Keine Störung'),'recovered green');
 // Brief technical warning and historical counter updates cannot trigger an automatic push.
 feed($m,$p,$start+360,$baseMono+360,['push_ok'=>0]);$m->Tick();
 feed($m,$p,$start+420,$baseMono+420,['push_ok'=>1,'alarms'=>1,'last_alarm'=>$start+390]);$m->Tick();
@@ -216,3 +217,20 @@ feed($m,$p,$start+540,$baseMono+540,['alarm'=>0]);$m->Tick();
 ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Keine Störung'),'alarm clears, no extra push');
 ensure(empty($GLOBALS['locks']),'quiet paths release locks');
 echo "PASS: full module integration, five checks, preflight recovery, quiet, real alarm and transient states.\n";
+
+// Build 7 regression: confirmed outage while quiet, watchdog paused, quiet
+// ends. Tile and push must use the SAME stored confirmed episode.
+$m->props['QuietEnabled']=true;$m->props['QuietStart']='04:45';$m->props['QuietEnd']='05:30';
+$m->attrs['State']=json_encode(jvhDefault($n));$p['seq']=0;$p['alarm']=0;$p['alarms']=0;$p['last_alarm']=0;
+feed($m,$p,$n,20000);
+$before=$GLOBALS['pushCalls'];
+for($i=10;$i<=300;$i+=10){$m->wall=$n+$i;$m->mono=20000+$i;$m->Tick();}
+ensure(str_contains($m->values['Tile'],'Verbindung unterbrochen')&&$GLOBALS['pushCalls']===$before,'confirmed quiet outage');
+$m->wall=$n+2700;$m->mono=22700;$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'offline latch also authorizes push after watchdog stall');
+$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'no duplicate after timer pause');
+$m->attrs['HookReady']=false;
+feed($m,$p,$n+2710,22710);
+$m->Tick();
+ensure($m->attrs['HookReady']&&str_contains($m->values['Tile'],'Keine Störung'),'authenticated POST repairs stale hook flag; tile clears');
+echo "PASS: canonical offline after watchdog stall and quiet end; authenticated hook recovery.\n";

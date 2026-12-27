@@ -153,3 +153,19 @@ ck(jvhNextPush($s,$n+2700,300,$m+2700,false)['kind']==='alarm','fresh continuing
 receive($s,$p,$n+2700,$m+2700,['alarm'=>0]);
 ck(jvhNextPush($s,$n+2700,300,$m+2700,false)===null,'completed quiet alarm silent');
 echo "PASS: quiet intervals, boundaries, and current-state-only after quiet.\n";
+
+// A confirmed outage remains an outage despite an arbitrary later watchdog gap.
+// This was the direct Build 7 mismatch between yellow tile and automatic push.
+$s=jvhDefault($n);$p=baseFrame($n);receive($s,$p,$n,$m);observe($s,$n,$m,300);
+ck(jvhOffline($s,$n+300,300,$m+300),'latch confirmed');
+jvhObserveLink($s,$n+2700,300,$m+2700);
+ck(jvhDisplayOffline($s,$n+2700,300,$m+2700)&&jvhNextPush($s,$n+2700,300,$m+2700)['kind']==='offline','one canonical offline condition after stall');
+$job=jvhReserve($s,$n+2700,300,$m+2700);
+ck(jvhComplete($s,$job,false,$n+2700,300,$m+2700),'failed offline recorded');
+ck(jvhNextPush($s,$n+2701,300,$m+2701)===null,'same failed kind retries bounded');
+receive($s,$p,$n+2702,$m+2702);
+ck(!jvhDisplayOffline($s,$n+2702,300,$m+2702)&&jvhNextPush($s,$n+2702,300,$m+2702)===null,'fresh receipt clears both paths');
+$s=jvhDefault($n);$p=baseFrame($n);receive($s,$p,$n,$m);
+receive($s,$p,$n-600,$m+60,['boot'=>'fedcba9876543210','seq'=>1]);
+ck($s['boot']==='fedcba9876543210'&&$s['ts']===$n-600,'large proven receiver clock rollback permits authenticated new boot');
+echo "PASS: canonical offline, late watchdog, bounded retry, large clock rollback recovery.\n";

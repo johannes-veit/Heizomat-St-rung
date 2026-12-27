@@ -45,6 +45,13 @@ int main(int argc,char**argv){
  }
  assert(attempts>500&&attempts<750&&offline.stale(86400000));
  offline.reconnect(86400000);assert(offline.due(86405000,state,true));offline.start(86405000,state);offline.finish(86406000,true);assert(!offline.stale(86406000));
+ // The overdue slot cannot bypass Retry-After or run continuously
+ // between failed attempts; a recovered connection gets periodic service.
+ SymSchedule fair;assert(fair.overdueSlot(0,state,true));fair.start(0,state);fair.finish(1000,true);
+ assert(!fair.overdueSlot(89999,state,true));assert(fair.overdueSlot(90000,state,true));
+ fair.start(90000,state);fair.finish(91000,false,120);
+ assert(!fair.overdueSlot(180000,state,true));assert(fair.overdueSlot(211000,state,true));
+ assert(fair.waitMs(200000)==11000);
  SymFrame f;f.state=state;f.state.alarm=1;f.state.alarms=7;f.state.lastAlarm=1798000000;f.state.accepted=3;f.epoch=1798000060;f.seq=42;strcpy(f.boot,"0123456789abcdef");
  char payload[512];assert(scPayload(f,"0.2.5-RC3",payload,sizeof payload));
  char tiny[20];assert(!scPayload(f,"0.2.5-RC3",tiny,sizeof tiny));

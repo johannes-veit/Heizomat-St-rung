@@ -10,7 +10,9 @@ function jvhDefault($now) {
             'lastGapSeconds'=>0,'lastGapAt'=>0,'maxGapSeconds'=>0,'retryKind'=>'','alarmQuiet'=>false,
             'linkChecks'=>0,'linkFirst'=>0,'linkLast'=>0,'linkLatched'=>false,'rxVerified'=>false,
             'faultMask'=>0,'faultFirst'=>0,'faultLast'=>0,'faultSampleAt'=>0,'faultSamples'=>0,
-            'lastPushKind'=>'','lastPushAt'=>0,'lastPushEvidence'=>''];
+            'lastPushKind'=>'','lastPushAt'=>0,'lastPushEvidence'=>'',
+            'logicVersion'=>8,'lastAttemptAt'=>0,'lastAttemptKind'=>'','lastAttemptResult'=>'',
+            'lastWatchdogAt'=>0,'lastWatchdogMono'=>0,'maxWatchdogGap'=>0];
 }
 function jvhDecode($body,$secret,$now) {
     if (!is_string($body)||strlen($body)>2048||!preg_match('/^[a-f0-9]{64}$/D',$secret)) return null;
@@ -35,11 +37,17 @@ function jvhDecode($body,$secret,$now) {
 // Returns new, duplicate or stale. Duplicate is ACKed but cannot refresh heartbeat.
 function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQuiet=false) {
     $p=$decoded['frame'];$sig=$decoded['sig'];
+    // A verified large receiver wall-clock rollback can make the old high-water
+    // timestamp impossible in the new time domain. Only discard it when it is
+    // outside the authentication window; boot history and sequence checks stay.
+    $clockRollback=$mono!==null&&$s['rxMono']>0&&$mono>=$s['rxMono']&&$s['rxAt']>0&&
+        $s['rxAt']+($mono-$s['rxMono'])-$now>360&&$s['ts']>$now+180;
+    $watermark=$clockRollback?0:$s['ts'];
     if ($s['boot']===$p['boot']) {
         if ($p['seq']===$s['seq']&&hash_equals($s['sig'],$sig))return 'duplicate';
         if ($p['seq']<=$s['seq'])return 'stale';
     } else {
-        if (in_array($p['boot'],$s['retired'],true)||($s['boot']!==''&&$p['ts']<=$s['ts']))return 'stale';
+        if (in_array($p['boot'],$s['retired'],true)||($s['boot']!==''&&$p['ts']<=$watermark))return 'stale';
         if ($s['boot']!=='') {
             $s['retired'][]=$s['boot'];
             // 64 retired boots within the 3-minute replay window is unrealistic;
@@ -62,7 +70,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
         $s['alarmQuiet']=$quiet;
     } elseif (!$newAlarm) {$s['count']=0;$s['due']=0;$s['alarmQuiet']=false;}
     else $s['alarmQuiet']=$quiet;
-    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=max($s['ts'],$p['ts']);$s['sig']=$sig;
+    $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=max($watermark,$p['ts']);$s['sig']=$sig;
     // Keep signed snapshot time for diagnostics/replay. Connectivity measures
     // a separate, local arrival clock. Only a new authenticated sequence resets it.
     if (!$first) {
@@ -93,7 +101,7 @@ function jvhAge($s,$now,$mono=null) {
 // The device normally sends every 60 s. A watchdog check is an observation
 // of missing authenticated heartbeats, not an active ping into the other VLAN.
 const JVH_CHECK_INTERVAL=60;
-const JVH_CHECK_MAX_GAP=100;
+const JVH_CHECK_MAX_GAP=300;
 const JVH_REQUIRED_CHECKS=5;
 const JVH_MIN_OFFLINE=300;
 const JVH_FRESH=120;
@@ -106,25 +114,34 @@ function jvhResetLink(&$s) {
 function jvhObserveLink(&$s,$now,$timeout,$mono=null) {
     $t=$mono??$now;
     if (!$s['lastSeen']||jvhAge($s,$now,$mono)<JVH_CHECK_INTERVAL)return jvhResetLink($s);
+    if($s['linkLatched'])return false;
     // After shutdown, a large clock step, or a watchdog stall, one sample
     // must not stand in for multiple checks. Restart the observation series.
     if (!$s['linkChecks']||$t<$s['linkLast']||$t-$s['linkLast']>JVH_CHECK_MAX_GAP) {
         $s['linkChecks']=1;$s['linkFirst']=$t;$s['linkLast']=$t;return true;
     }
-    if ($t-$s['linkLast']<JVH_CHECK_INTERVAL)return false;
+    if ($t-$s['linkLast']<JVH_CHECK_INTERVAL) {
+        if(!$s['linkLatched']&&jvhLinkProof($s,$now,$timeout,$mono)){$s['linkLatched']=true;return true;}
+        return false;
+    }
     $s['linkChecks']=min(JVH_REQUIRED_CHECKS,$s['linkChecks']+1);
     $s['linkLast']=$t;
-    if(jvhOffline($s,$now,$timeout,$mono))$s['linkLatched']=true;
+    if(jvhLinkProof($s,$now,$timeout,$mono))$s['linkLatched']=true;
     return true;
 }
-function jvhOffline($s,$now,$timeout,$mono=null) {
+function jvhLinkProof($s,$now,$timeout,$mono=null) {
     $t=$mono??$now;
     return $s['lastSeen']>0&&jvhAge($s,$now,$mono)>=jvhTimeout($timeout)&&
         $s['linkChecks']>=JVH_REQUIRED_CHECKS&&$s['linkLast']-$s['linkFirst']>=(JVH_REQUIRED_CHECKS-1)*JVH_CHECK_INTERVAL&&
         $t>=$s['linkLast']&&$t-$s['linkLast']<=JVH_CHECK_MAX_GAP;
 }
+function jvhOffline($s,$now,$timeout,$mono=null) {
+    // Exactly the same confirmed episode drives the tile, online flag and push.
+    // Once confirmed, a delayed watchdog cannot undo a real ongoing outage.
+    return $s['lastSeen']>0&&$s['linkLatched']&&jvhAge($s,$now,$mono)>=jvhTimeout($timeout);
+}
 function jvhDisplayOffline($s,$now,$timeout,$mono=null) {
-    return jvhOffline($s,$now,$timeout,$mono)||($s['linkLatched']&&jvhAge($s,$now,$mono)>=jvhTimeout($timeout));
+    return jvhOffline($s,$now,$timeout,$mono);
 }
 function jvhFresh($s,$now,$mono=null) {
     return $s['rxVerified']&&$s['lastSeen']>0&&jvhAge($s,$now,$mono)+max(0,$s['rxAt']-$s['lastSeen'])<JVH_FRESH&&
@@ -216,14 +233,23 @@ function jvhNormalizeClock(&$s,$now) {
     }
     return $changed;
 }
+function jvhRetryReady($s,$kind,$now) {
+    // A previous failed technical notification must not block an offline or alarm job.
+    return $s['retryKind']!==$kind||$now>=$s['retryAt'];
+}
+function jvhWatchdog(&$s,$now,$mono) {
+    if($s['lastWatchdogMono']>0&&$mono>=$s['lastWatchdogMono'])
+        $s['maxWatchdogGap']=max($s['maxWatchdogGap'],$mono-$s['lastWatchdogMono']);
+    $s['lastWatchdogAt']=$now;$s['lastWatchdogMono']=$mono;
+}
 function jvhNextPush($s,$now,$timeout,$mono=null,$quiet=false) {
     if ($quiet)return null;
-    if (!$s['lastSeen']||$now<$s['retryAt'])return null;
+    if (!$s['lastSeen'])return null;
     $offline=jvhOffline($s,$now,$timeout,$mono);
-    if ($s['alarm']&&jvhFresh($s,$now,$mono)&&$now>=$s['due'])return ['kind'=>'alarm','title'=>'HEIZOMAT STOERUNG','text'=>'Heizomat-Stoerung erkannt bzw. noch nicht zurueckgesetzt.'];
-    if ($offline&&!$s['offlineSent'])return ['kind'=>'offline','title'=>'HEIZOMAT OFFLINE','text'=>'Seit mindestens '.jvhTimeout($timeout).' s kein neues signiertes Lebenszeichen; '.JVH_REQUIRED_CHECKS.' getrennte Pruefungen fehlgeschlagen. M5Stack, Strom, Internet oder Symcon Connect pruefen.'];
+    if ($s['alarm']&&jvhFresh($s,$now,$mono)&&$now>=$s['due']&&jvhRetryReady($s,'alarm',$now))return ['kind'=>'alarm','title'=>'HEIZOMAT STOERUNG','text'=>'Heizomat-Stoerung erkannt bzw. noch nicht zurueckgesetzt.'];
+    if ($offline&&!$s['offlineSent']&&jvhRetryReady($s,'offline',$now))return ['kind'=>'offline','title'=>'HEIZOMAT OFFLINE','text'=>'Seit mindestens '.jvhTimeout($timeout).' s kein neues signiertes Lebenszeichen; '.JVH_REQUIRED_CHECKS.' getrennte Pruefungen fehlgeschlagen. M5Stack, Strom, Internet oder Symcon Connect pruefen.'];
     // Resolved incidents remain in diagnostic counters, never a new push.
-    if (!$offline&&jvhFaultConfirmed($s,$now,$mono)&&!$s['faultSent'])return ['kind'=>'fault','title'=>'HEIZOMAT UEBERWACHUNG','text'=>'Ueberwachung seit mindestens 5 Minuten beeintraechtigt: '.jvhFaultText($s['faultMask']).'.'];
+    if (!$offline&&jvhFaultConfirmed($s,$now,$mono)&&!$s['faultSent']&&jvhRetryReady($s,'fault',$now))return ['kind'=>'fault','title'=>'HEIZOMAT UEBERWACHUNG','text'=>'Ueberwachung seit mindestens 5 Minuten beeintraechtigt: '.jvhFaultText($s['faultMask']).'.'];
     return null;
 }
 function jvhPushResult(&$s,$job,$ok,$now) {

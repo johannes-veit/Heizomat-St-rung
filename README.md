@@ -1,10 +1,18 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC4**, Symcon-Modul 0.2 Build 7. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC5**, Symcon-Modul 0.2 Build 8. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## RC4: Symcon Connect TLS
 
 Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem öffentlichen Mozilla-Systemtruststore. Pushover-Truststore unverändert. TLS-Fehlercode im Diagnosebericht und verlängerte Connect-Handshake-Frist; HTTPS-Zertifikats- und HMAC-Prüfung bleiben verpflichtend. Keine Konfigurations-/NVS-Änderung; OTA-App für vorhandenes RC3. Die konkrete Live-Verbindung ist nach dem Update zu prüfen.
+
+## Build 8 / RC5: gemeinsame Zustandslogik und Wiederanlauf
+
+- Ein bestätigter Offline-Zustand bleibt für Anzeige, Online-Variable und Push identisch, bis ein neuer authentifizierter Empfang die Episode beendet. Watchdog-Verzögerungen nach der Bestätigung und das Ende einer Ruhezeit können die Push-Berechtigung nicht mehr auseinanderlaufen lassen. Vor Bestätigung weiterhin mindestens 300 s und fünf getrennte Prüfungen; verzögerte Prüfungen bis 300 s Abstand werden berücksichtigt, nicht als fiktive Mehrfachprüfungen gezählt.
+- Schneller WebHook-ACK ohne Visualisierungs-/Empfängersuche; Kachel aus persistiertem Zustand beim nächsten 10-s-Watchdog aktualisiert. Gültiger POST repariert veralteten Bereitschaftsmarker. Begrenzter Registrierungsversuch bei fehlendem Empfang; fremde Hooks bleiben geschützt.
+- Diagnose: letzter WebHook (auch Ablehnung), Watchdog-Zeit und maximaler Abstand, letzter angenommener Push und letzter Versandversuch (auch fehlendes Ziel/Fehler). Signaturschutz und 180-s-Fenster unverändert; großer nachweisbarer lokaler Zeitrücksprung kann alten Zeitstempel-Wasserstand berichtigen, Boot-/Sequenzschutz bleibt.
+- Stack RC5: fällige Lebenszeichen bekommen bei Pushover-Rückstau einen begrenzten Slot, Erstalarm weiter vorrangig; kein dauerhaftes Zurückhalten durch schwankende Tonqualifikation. Bei HTTP 403/409 schnellere erneute Zustandsaufnahme und begrenzte NTP-Neusynchronisierung, explizites Retry-After bleibt erhalten. Abgelaufene Symcon-Quarantäne wird gelöscht; 15-min-Schutz nach echtem TLS-Hänger bleibt, um akustische Überwachung vor Neustartschleifen zu schützen. Diagnose zeigt Versuche, signierte Bestätigungen, Wartezeit und Quarantäne. NVS- und Partitionierungsformat unverändert.
+- Installation: zuerst Symcon Build 8 aktualisieren. RC5 ist mit dem bisherigen signierten Protokoll kompatibel, separat per OTA-App-BIN installierbar. Keine neue Kopplung erforderlich; Hardware-/Connect-Livetest bleibt notwendig.
 
 ## Symcon Build 7: robuste Mehrfachprüfung
 
