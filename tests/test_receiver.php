@@ -21,15 +21,15 @@ $p['boot']='0123456789abcdef';$p['seq']=999;$p['ts']=$t+2;
 ck(jvhApply($s,incoming($p,$key,$t+2),$t+2)==='stale','retired boot denied');
 ck(jvhOffline($s,$t+181,180),'loss detected');
 echo "PASS: real PHP receiver HMAC, replay, schedule, missed alarms, reboot and offline.\n";
-// Delayed frame arrives just before expiry: must not make the tile green
-// for another full timeout; duplicate must not revive it.
+// A delayed but newly authenticated frame proves connectivity at reception.
+// Keep snapshot time separately; duplicates cannot refresh reception.
 $n=1800000000;
 $p=['v'=>1,'device'=>'heizomat','fw'=>'0.2.5-RC3','boot'=>'0123456789abcdef','seq'=>1,'ts'=>$n,'armed'=>1,'alarm'=>0,'candidate'=>0,'audio'=>1,'storage'=>1,'push_ok'=>1,'journal_ok'=>1,'alarms'=>0,'last_alarm'=>0,'push_count'=>0];
 $s=jvhDefault($n);
 ck(jvhApply($s,incoming($p,$key,$n+179),$n+179)==='new','delayed frame');
-ck($s['lastSeen']===$n&&jvhOffline($s,$n+180,180),'delayed frame expires at original timestamp');
+ck($s['lastSeen']===$n&&$s['rxAt']===$n+179&&!jvhOffline($s,$n+180,180),'delayed valid frame restores connection at receipt');
 $s['offlineSent']=true;$p['seq']=2;$p['ts']=$n+1;
-ck(jvhApply($s,incoming($p,$key,$n+181),$n+181)==='new'&&$s['offlineSent'],'old frame cannot repeat offline notification');
+ck(jvhApply($s,incoming($p,$key,$n+181),$n+181)==='new'&&!$s['offlineSent'],'new authenticated sequence resets offline episode');
 $p['seq']=3;$p['ts']=$n+182;
 ck(jvhApply($s,incoming($p,$key,$n+182),$n+182)==='new'&&!$s['offlineSent'],'fresh frame restores online');
 $p['seq']=4;$p['ts']=$n+183;$p['alarm']=1;$p['alarms']=1;$p['last_alarm']=$n+183;
@@ -56,7 +56,7 @@ $job=jvhReserve($s,$n+369,180);ck($job['kind']==='offline','reserve offline');
 $p['seq']=9;$p['ts']=$n+370;
 jvhApply($s,incoming($p,$key,$n+370),$n+370);
 ck(!jvhComplete($s,$job,true,$n+371,180)&&!$s['offlineSent'],'recovery during offline push');
-echo "PASS: delayed-snapshot freshness, offline deduplication, short incident, concurrent receiver/push and new incident isolation.\n";
+echo "PASS: independent snapshot and reception clocks, offline deduplication, short incident, concurrent receiver/push and new incident isolation.\n";
 // Subsequent NTP correction in same boot, newer authenticated sequence
 // accepted; high-water timestamp for cross-boot replay prevention retained.
 $p['seq']=10;$p['ts']=$n+360;
@@ -80,3 +80,54 @@ ck(!jvhComplete($s,$job,true,$n+737,180)&&!$s['offlineSent'],'old outage complet
 $s['alarm']=true;$s['count']=0;$s['due']=$n+99999;$s['retryAt']=$n+99999;
 ck(jvhNormalizeClock($s,$n+738)&&$s['retryAt']===$n+798&&$s['due']===$n+738,'bounded retry after clock rollback');
 echo "PASS: clock adjustment, independent fault generations and separate outage completion.\n";
+
+// Receive-clock tolerance is independent of wall-clock jumps and sender timestamps.
+$n=(new DateTimeImmutable('2026-12-27 04:45:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+$p=['v'=>1,'device'=>'heizomat','fw'=>'0.2.5-RC4','boot'=>'0123456789abcdef','seq'=>1,'ts'=>$n,'armed'=>1,'alarm'=>0,'candidate'=>0,'audio'=>1,'storage'=>1,'push_ok'=>1,'journal_ok'=>1,'alarms'=>0,'last_alarm'=>0,'push_count'=>0];
+$s=jvhDefault($n);$mono=10000;
+jvhApply($s,incoming($p,$key,$n),$n,300,$mono);
+ck(!jvhOffline($s,$n+5000,300,$mono+299),'forward wall correction not offline');
+ck(!jvhOffline($s,$n-5000,300,$mono+299),'backward wall correction not offline');
+ck(jvhOffline($s,$n-5000,300,$mono+300),'exact 300 seconds continuous silence');
+ck(!jvhOffline($s,$n+359,360,$mono+359)&&jvhOffline($s,$n+360,360,$mono+360),'configured 360 second boundary');
+ck(jvhApply($s,incoming($p,$key,$n+60),$n+60,300,$mono+60)==='duplicate'&&$s['rxMono']===$mono,'duplicates never reset timer');
+$p['seq']=2;$p['ts']=$n+280;
+jvhApply($s,incoming($p,$key,$n+280),$n+280,300,$mono+280);
+ck(!jvhOffline($s,$n+500,300,$mono+500)&&$s['lastGapSeconds']===280,'recovery within tolerance; diagnostic gap');
+$job=jvhReserve($s,$n+580,300,$mono+580);
+ck($job['kind']==='offline'&&jvhCanSend($s,$job,$n+580,300,$mono+580),'real outage eligible');
+$p['seq']=3;$p['ts']=$n+581;
+jvhApply($s,incoming($p,$key,$n+581),$n+581,300,$mono+581);
+ck(!jvhCanSend($s,$job,$n+581,300,$mono+581)&&$s['retryAt']===0,'recovery cancels unsent offline job');
+ck(jvhNormalizeReception($s,10)&&!jvhOffline($s,$n+6000,300,10),'monotonic reset gets bounded grace');
+ck(!jvhNormalizeReception($s,11)&&jvhOffline($s,$n+6000,300,310),'grace is not repeatedly extended');
+
+// Configurable daily window: start inclusive, end exclusive, midnight and DST.
+ck(!jvhQuietAt($n-1,'04:45','05:30')&&jvhQuietAt($n,'04:45','05:30'),'quiet start');
+ck(jvhQuietAt($n+2699,'04:45','05:30')&&!jvhQuietAt($n+2700,'04:45','05:30'),'quiet end');
+ck(jvhQuietAt($n,'22:00','06:00')&&!jvhQuietAt($n,'06:00','22:00'),'overnight window');
+ck(!jvhQuietAt($n,'04:45','04:45')&&!jvhQuietAt($n,'25:00','06:00')&&!jvhQuietAt($n,'04:45','05:30',false),'invalid/equal/disabled fail open');
+$summer=(new DateTimeImmutable('2026-07-01 05:02:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+ck(jvhQuietAt($summer,'04:45','05:30'),'summer time local');
+$s=jvhDefault($n);$p['seq']=1;$p['ts']=$n;$p['alarm']=0;$p['alarms']=0;$p['last_alarm']=0;
+jvhApply($s,incoming($p,$key,$n),$n,300,1000,true,false);
+ck(jvhNextPush($s,$n+600,300,1600,true)===null,'offline silent in quiet');
+ck(jvhNextPush($s,$n+2700,300,3700,false)['kind']==='offline','persistent offline eligible after quiet');
+$p['seq']=2;$p['ts']=$n+1000;
+jvhApply($s,incoming($p,$key,$n+1000),$n+1000,300,2000,true,false);
+$p['seq']=3;$p['ts']=$n+2699;
+jvhApply($s,incoming($p,$key,$n+2699),$n+2699,300,3699,true,false);
+ck(jvhNextPush($s,$n+2700,300,3700,false)===null,'recovered offline not sent after quiet');
+$p['seq']=4;$p['ts']=$n+2700;$p['alarm']=1;$p['alarms']=1;$p['last_alarm']=$n+2700;
+jvhApply($s,incoming($p,$key,$n+2700),$n+2700,300,3700,false,false);
+$job=jvhReserve($s,$n+2700,300,3700,false);
+ck($job['kind']==='alarm'&&!jvhCanSend($s,$job,$n+2700,300,3700,true),'quiet boundary cancels reserved alarm');
+ck(jvhCancel($s,$job)&&$s['count']===0,'cancel does not consume push interval');
+$s=jvhDefault($n);$p['seq']=1;$p['ts']=$n;$p['alarm']=1;$p['alarms']=1;$p['last_alarm']=$n;
+jvhApply($s,incoming($p,$key,$n),$n,300,1000,true,true);
+ck(jvhNextPush($s,$n+600,300,1600,true)===null,'real alarm quiet');
+ck(jvhNextPush($s,$n+2700,300,3700,false)['kind']==='alarm','persistent alarm after quiet');
+$p['seq']=2;$p['ts']=$n+2699;$p['alarm']=0;
+jvhApply($s,incoming($p,$key,$n+2699),$n+2699,300,3699,true,true);
+ck(jvhNextPush($s,$n+2700,300,3700,false)===null&&$s['missed']===0,'quiet-only resolved alarm no retrospective push');
+echo "PASS: monotonic tolerance, recovery, configurable quiet hours, persistent and resolved events.\n";

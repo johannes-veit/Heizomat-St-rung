@@ -1,10 +1,18 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC4**, Symcon-Modul 0.2 Build 5. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC4**, Symcon-Modul 0.2 Build 6. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## RC4: Symcon Connect TLS
 
 Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem öffentlichen Mozilla-Systemtruststore. Pushover-Truststore unverändert. TLS-Fehlercode im Diagnosebericht und verlängerte Connect-Handshake-Frist; HTTPS-Zertifikats- und HMAC-Prüfung bleiben verpflichtend. Keine Konfigurations-/NVS-Änderung; OTA-App für vorhandenes RC3. Die konkrete Live-Verbindung ist nach dem Update zu prüfen.
+
+## Symcon Build 6: Offline-Toleranz und tägliche Push-Ruhezeit
+
+- Bestehende Instanzen im Modul-Control aktualisieren, nicht löschen. Firmware RC4, Kopplung, Push-Ziel und eingestellte Offline-Frist bleiben erhalten. Neue Instanzen: 300 s.
+- Ruhezeit standardmäßig aktiv, 04:45–05:30 Uhr, frei einstellbar (HH:MM, Europe/Berlin, auch über Mitternacht). Ungültige oder gleiche Zeiten deaktivieren die Sperre; man kann sie auch per Checkbox abschalten.
+- Während der Ruhezeit werden keine automatischen Symcon-Push-Aufträge erteilt, auch nicht bei Heizomat-Alarm. Kachel und Empfang bleiben aktiv; Pushover und manuell angeforderter Symcon-Test-Push sind unabhängig. Nach Ende werden weiterhin relevante fällige Meldungen weitergeführt; vollständig innerhalb der Ruhezeit entstandene und wieder beendete Alarme werden nicht nachgemeldet. Vorher schon bekannte Nachmeldungen bleiben erhalten.
+- Offline erst nach ununterbrochener, einstellbarer Empfangslücke; frische signierte Sequenz widerruft offene Offline-Meldung. Vor Absendung wird nochmals geprüft; bereits von Symcon angenommene Push-Aufträge können nicht zurückgerufen werden.
+- Versteckte Diagnosevariable „Lebenszeichen und Ruhezeit“ zeigt letzte Empfangszeit, letzte Empfangslücke ab 90 s, größte Lücke und Ruhezeitstatus. Bei Neustart des monotonen Zeitgebers oder Migration wird einmalig eine volle Beobachtungsfrist eingeräumt. Die konkrete Ursache des täglichen Ausfalls kann nur mit echten Empfangsdaten bestimmt werden.
 
 ## Installation in IP-Symcon
 
@@ -18,13 +26,13 @@ Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem
 | --- | --- |
 | Keine Störung – Pastellgrün, statisch | Gültige Lebenszeichen, keine bestätigte Störung, Überwachung intakt |
 | Störung – sanft pastellrot pulsierend | Bestätigter Alarm oder technische Überwachungsstörung einschließlich fehlendem/fehlgeschlagenem Symcon-Push, Verbindung besteht |
-| Verbindung unterbrochen – Pastellgelb, statisch | Noch nicht verbunden, Empfänger nicht aktiv oder letztes gültiges Lebenszeichen älter als 180 s (einstellbar) |
+| Verbindung unterbrochen – Pastellgelb, statisch | Noch nicht verbunden, Empfänger nicht aktiv oder letztes gültiges Lebenszeichen mindestens 300 s ohne neuen gültigen Empfang (einstellbar) |
 
 Bei gleichzeitigem Kommunikationsausfall zeigt die Kachel gelb; letzter Alarmzustand und Alarm-Push-Folge bleiben erhalten. Die Kachel enthält ausschließlich den jeweiligen Text, ohne weitere Werte oder Schaltflächen. Originalfarbtöne aus JVGaragentor/JVSchiebetor: Grün #9de1ba, statisches Gelb #f3d893, Rot #f9d5d0 bis #ec9992 mit 1,6-s-Puls und schwarzer Schrift. Reduzierte Animationen werden gemäß Betriebssystem-/Browser-Einstellung berücksichtigt.
 
 ## Datenweg und Alarm
 
-Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; ein festhängender Netzwerkkanal wird nach dem kontrollierten Neustart separat bis zu 15 Minuten pausiert, um wiederholte Neustarts und Verlust der Zeitqualifikation zu vermeiden. Echte Alarme haben Vorrang vor Testmeldungen. Ein dauerhaft fehlerhaftes Journal wird als Überwachungsstörung angezeigt; Symcon verwendet separat die automatisch ermittelte oder explizit gewählte Kachelvisualisierung. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, nach 180 s ohne gültigen neuen Zustand offline. Wiederholte Telegramme verlängern Online-Status nicht. Verspätete Telegramme zählen nur bis zur Frist ab dem signierten Aufnahmezeitpunkt, nicht ab Eingang. Ein langsamer Push hält keine Empfangssperre; Empfängerwechsel, neue Störungs-/Offline-Episoden und Uhrzeitkorrekturen werden separat geprüft. Das Ergebnis wird nur dem reservierten Ereignis zugeordnet. Bestätigte, vor dem Erst-Push beendete Alarme werden nachgemeldet.
+Stack → ausgehendes HTTPS → Symcon Connect → WebHook auf SymBox. Keine direkte VLAN-Verbindung, kein Portforwarding. Eigenständiges Pushover bleibt erhalten; ein festhängender Netzwerkkanal wird nach dem kontrollierten Neustart separat bis zu 15 Minuten pausiert, um wiederholte Neustarts und Verlust der Zeitqualifikation zu vermeiden. Echte Alarme haben Vorrang vor Testmeldungen. Ein dauerhaft fehlerhaftes Journal wird als Überwachungsstörung angezeigt; Symcon verwendet separat die automatisch ermittelte oder explizit gewählte Kachelvisualisierung. HTTPS nur mit gültigem Zertifikat, HMAC-SHA256 authentifiziert, mit signierter Empfangsbestätigung, Sequenz und Zeitfenster. Standard-Lebenszeichen alle 60 s; bei Statusänderung zeitnah, standardmäßig nach 300 s ohne gültigen neuen Empfang offline. Wiederholte Telegramme verlängern Online-Status nicht. Neue authentifizierte Telegramme innerhalb des unveränderten 180-s-Signaturzeitfensters setzen den Empfangstimer ab tatsächlichem Eingang zurück. Ein monotoner Zeitgeber schützt die Offline-Erkennung vor Uhrzeitkorrekturen. Ein langsamer Push hält keine Empfangssperre; Empfängerwechsel, neue Störungs-/Offline-Episoden und Uhrzeitkorrekturen werden separat geprüft. Das Ergebnis wird nur dem reservierten Ereignis zugeordnet. Bestätigte, vor dem Erst-Push beendete Alarme werden nachgemeldet.
 
 Standardmäßig 5 Minuten wiederkehrendes passendes Piepen zur ersten Meldung. Zwei weitere Meldungen im Abstand von 5 Minuten, Meldung 4–10 alle 30 Minuten, ab Meldung 11 unbegrenzt alle 60 Minuten bis zum Alarmende. Symcon übernimmt den bereits bestätigten Alarm direkt. Ein lokal gespeicherter Ereigniszähler ermöglicht begrenzte Nachmeldung; keine garantierte Handy-Zustellung.
 

@@ -8,6 +8,10 @@ class IPSModuleStrict {
     public function Create():void{}
     public function ApplyChanges():void{}
     protected function ProcessHookData():void{}
+    protected function RegisterPropertyBoolean($k,$v){$this->props[$k]??=$v;}
+    protected function RegisterPropertyString($k,$v){$this->props[$k]??=$v;}
+    protected function ReadPropertyBoolean($k){return $this->props[$k];}
+    protected function ReadPropertyString($k){return $this->props[$k];}
     protected function RegisterPropertyInteger($k,$v){$this->props[$k]??=$v;}
     protected function RegisterAttributeString($k,$v){$this->attrs[$k]??=$v;}
     protected function RegisterAttributeBoolean($k,$v){$this->attrs[$k]??=$v;}
@@ -66,12 +70,14 @@ $GLOBALS['visus']=[300,301];$GLOBALS['alarmInstances']=[];$GLOBALS['alarmProps']
 $GLOBALS['allowHook']=false;$GLOBALS['hooks']=[];$GLOBALS['locks']=[];$GLOBALS['pushCalls']=0;
 require __DIR__.'/../JVHeizomat/module.php';
 class TestableHeizomat extends JVHeizomat {
-    public $body='',$response=[];
+    public $body='',$response=[],$wall=null,$mono=null;
+    protected function JvhWall():int{return $this->wall??time();}
+    protected function JvhMono():int{return $this->mono??(int)floor(hrtime(true)/1000000000);}
     protected function JvhReadHookBody(){return $this->body;}
     protected function JvhReply(int $status,array $payload):void{$this->response=[$status,$payload];}
     public function Request($method,$body){$_SERVER['REQUEST_METHOD']=$method;$this->body=$body;$this->ProcessHookData();return $this->response;}
 }
-$m=new TestableHeizomat();$m->Create();ensure($m->status===201,'hook unavailable at startup');
+$m=new TestableHeizomat();$m->Create();$m->props['QuietEnabled']=false;ensure($m->status===201,'hook unavailable at startup');
 $secret=$m->attrs['Secret'];ensure(strlen($secret)===64,'generated once');
 $GLOBALS['allowHook']=true;$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===102&&$m->timers['Watchdog']===10000,'retry correct');
@@ -127,7 +133,7 @@ $m->props['PushTarget']=300;$GLOBALS['pushOK']=false;
 ensure(!$m->TestPush()&&str_contains($m->values['Tile'],'>Störung<'),'failed test push red');
 $GLOBALS['pushOK']=true;
 ensure($m->TestPush()&&str_contains($m->values['Tile'],'Keine Störung'),'successful test clears local push fault');
-$s=json_decode($m->attrs['State'],true);$s['lastSeen']=time()-180;$m->attrs['State']=json_encode($s);$m->Tick();
+$s=json_decode($m->attrs['State'],true);$s['lastSeen']=time()-300;$s['rxMono']=(int)floor(hrtime(true)/1000000000)-300;$m->attrs['State']=json_encode($s);$m->Tick();
 ensure(str_contains($m->values['Tile'],'Verbindung unterbrochen'),'watchdog yellow');
 $GLOBALS['hooks']=[['Hook'=>'/hook/jvheizomat','TargetID'=>999]];$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===201&&!$m->attrs['HookReady'],'foreign hook never replaced');
@@ -154,3 +160,22 @@ ensure(!$m->attrs['StateFault']&&str_contains($m->values['Tile'],'Keine Störung
 $state=$m->attrs['State'];ensure($m->Request('POST',$envelope)[0]===200&&$m->attrs['State']===$state,'duplicate ACK without state refresh');
 ensure(empty($GLOBALS['locks']),'all handler locks released');
 echo "PASS: simulated module lifecycle, retry after startup, pairing preservation, push target, receiver not blocked during push, stale completion, watchdog and hook conflict.\n";
+
+// Real Tick calls in daily quiet window with deterministic time injection.
+$n=(new DateTimeImmutable('2026-12-27 05:02:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+$m->props['QuietEnabled']=true;$m->props['QuietStart']='04:45';$m->props['QuietEnd']='05:30';
+$m->wall=$n;$m->mono=10000;
+$s=json_decode($m->attrs['State'],true);$s['lastSeen']=$n-360;$s['ts']=$n-360;$s['rxAt']=$n-360;$s['rxMono']=9640;$s['retryAt']=0;$s['offlineSent']=false;
+$m->attrs['State']=json_encode($s);$before=$GLOBALS['pushCalls'];
+$m->Tick();ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'quiet offline yellow but silent');
+$m->wall=$n+1680;$m->mono=11680;
+$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'persistent outage sends at 05:30');
+$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'one offline push per outage');
+$s=json_decode($m->attrs['State'],true);$s['alarm']=true;$s['due']=$n;$s['count']=0;$s['retryAt']=0;
+$s['rxMono']=12000;$s['rxAt']=$n;$s['lastSeen']=$n;$s['ts']=$n;
+$m->attrs['State']=json_encode($s);$m->wall=$n;$m->mono=12000;
+$m->Tick();ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'>Störung<'),'quiet alarm red but silent');
+$m->wall=$n+1680;$m->mono=13680;$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+2,'persistent alarm sends when quiet ends');
+ensure(empty($GLOBALS['locks']),'quiet paths release locks');
+echo "PASS: module quiet integration, offline and actual alarm after end.\n";

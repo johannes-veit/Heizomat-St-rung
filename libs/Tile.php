@@ -1,10 +1,10 @@
 <?php
 // Pure HTML/CSS; the palette and slow pulse match JVGaragentor/JVSchiebetor.
 // No JS, network requests, user input, or external assets in the tile.
-function jvhTile($s, $now, $timeout, $receiverReady = true, $localPushReady = true) {
+function jvhTile($s, $now, $timeout, $receiverReady = true, $localPushReady = true, $mono = null) {
     // Connection loss takes precedence over a previously confirmed alarm.
     // The alarm is retained independently, never silently reset by the tile.
-    if (!$receiverReady || !$s['lastSeen'] || jvhOffline($s,$now,$timeout)) {
+    if (!$receiverReady || !$s['lastSeen'] || jvhOffline($s,$now,$timeout,$mono)) {
         $text='Verbindung unterbrochen'; $color='#f3d893'; $extra='box-shadow:0 0 13px #e7ba6166;';
     } elseif ($s['alarm'] || jvhFault($s) || !$localPushReady) {
         $text='Störung'; $color='#efaaa7'; $extra='box-shadow:0 0 13px #dc777788;animation:jvhHeatAlarm 1.6s ease-in-out infinite;';
