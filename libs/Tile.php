@@ -4,9 +4,9 @@
 function jvhTile($s, $now, $timeout, $receiverReady = true, $localPushReady = true, $mono = null) {
     // Connection loss takes precedence over a previously confirmed alarm.
     // The alarm is retained independently, never silently reset by the tile.
-    if (!$receiverReady || !$s['lastSeen'] || jvhOffline($s,$now,$timeout,$mono)) {
+    if (!$receiverReady || !$s['lastSeen'] || jvhDisplayOffline($s,$now,$timeout,$mono)) {
         $text='Verbindung unterbrochen'; $color='#f3d893'; $extra='box-shadow:0 0 13px #e7ba6166;';
-    } elseif ($s['alarm'] || jvhFault($s) || !$localPushReady) {
+    } elseif ($s['alarm'] || jvhFaultConfirmed($s,$now,$mono) || !$localPushReady) {
         $text='Störung'; $color='#efaaa7'; $extra='box-shadow:0 0 13px #dc777788;animation:jvhHeatAlarm 1.6s ease-in-out infinite;';
     } else {
         $text='Keine Störung'; $color='#9de1ba'; $extra='box-shadow:0 0 13px #68bb8b88;';

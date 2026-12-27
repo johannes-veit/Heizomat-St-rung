@@ -55,13 +55,16 @@ function IPS_GetName($id){return 'Test Kachelvisualisierung';}
 function IPS_SetHidden($id,$hidden){}
 function CC_GetUrl($id){return 'https://test-123.ipmagic.de/';}
 function IPS_SemaphoreEnter($name,$ms){if(isset($GLOBALS['locks'][$name]))return false;$GLOBALS['locks'][$name]=true;return true;}
-function IPS_SemaphoreLeave($name){unset($GLOBALS['locks'][$name]);}
+function IPS_SemaphoreLeave($name){
+    unset($GLOBALS['locks'][$name]);
+    if($name==='JVH_RX_100'&&isset($GLOBALS['afterRx']))($GLOBALS['afterRx'])();
+}
 function VISU_PostNotificationEx($target,$title,$text,$icon,$sound,$id){
     ensure($id===0&&$icon==='Alert','notification independent of tile link');
     $GLOBALS['lastTarget']=$target;
     // Prove the active receiver semaphore is released during a real push call.
     if(isset($GLOBALS['locks']['JVH_RX_100']))throw new RuntimeException('receiver locked while pushing');
-    ++$GLOBALS['pushCalls'];
+    ++$GLOBALS['pushCalls'];$GLOBALS['lastTitle']=$title;
     if(isset($GLOBALS['duringPush']))($GLOBALS['duringPush'])();
     return ($GLOBALS['pushOK']??true)?123:false;
 }
@@ -97,7 +100,7 @@ ensure(!$m->TestPush(),'legacy WFC not accepted as VISU');
 $m->props['PushTarget']=300;
 ensure($m->TestPush()&&$GLOBALS['pushCalls']===3,'explicit VISU target selected');
 
-$n=time();$s=jvhDefault($n);$s['lastSeen']=$n;$s['alarm']=$s['armed']=$s['audio']=$s['storage']=$s['pushOK']=$s['journalOK']=true;$s['counter']=1;$s['lastAlarm']=$n;$s['due']=$n;$s['boot']='0123456789abcdef';$s['seq']=1;$s['ts']=$n;$s['sig']=str_repeat('a',64);
+$n=time();$s=jvhDefault($n);$s['lastSeen']=$n;$s['rxAt']=$n;$s['rxMono']=(int)floor(hrtime(true)/1000000000);$s['rxVerified']=true;$s['alarm']=$s['armed']=$s['audio']=$s['storage']=$s['pushOK']=$s['journalOK']=true;$s['counter']=1;$s['lastAlarm']=$n;$s['due']=$n;$s['boot']='0123456789abcdef';$s['seq']=1;$s['ts']=$n;$s['sig']=str_repeat('a',64);
 $m->attrs['State']=json_encode($s);
 $GLOBALS['duringPush']=function()use($m){
     // Emulate a new event through the receiver while WFC waits.
@@ -133,8 +136,15 @@ $m->props['PushTarget']=300;$GLOBALS['pushOK']=false;
 ensure(!$m->TestPush()&&str_contains($m->values['Tile'],'>Störung<'),'failed test push red');
 $GLOBALS['pushOK']=true;
 ensure($m->TestPush()&&str_contains($m->values['Tile'],'Keine Störung'),'successful test clears local push fault');
-$s=json_decode($m->attrs['State'],true);$s['lastSeen']=time()-300;$s['rxMono']=(int)floor(hrtime(true)/1000000000)-300;$m->attrs['State']=json_encode($s);$m->Tick();
-ensure(str_contains($m->values['Tile'],'Verbindung unterbrochen'),'watchdog yellow');
+$s=json_decode($m->attrs['State'],true);$start=time();$mono=(int)floor(hrtime(true)/1000000000);
+$s['lastSeen']=$s['rxAt']=$start;$s['ts']=$start;$s['rxMono']=$mono;$s['rxVerified']=true;$m->attrs['State']=json_encode($s);
+$before=$GLOBALS['pushCalls'];
+for($i=10;$i<=290;$i+=10){$m->wall=$start+$i;$m->mono=$mono+$i;$m->Tick();}
+ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Keine Störung'),'watchdog no premature offline push');
+$m->wall=$start+300;$m->mono=$mono+300;$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'watchdog yellow after five checks');
+ensure(str_contains($m->values['NotificationDiagnostic'],'5 Pruefungen'),'push evidence persisted');
+$m->wall=null;$m->mono=null;
 $GLOBALS['hooks']=[['Hook'=>'/hook/jvheizomat','TargetID'=>999]];$m->attrs['HookRetryAt']=0;$m->Tick();
 ensure($m->status===201&&!$m->attrs['HookReady'],'foreign hook never replaced');
 ensure($m->attrs['Secret']===$secret,'configuration preserved');
@@ -161,21 +171,48 @@ $state=$m->attrs['State'];ensure($m->Request('POST',$envelope)[0]===200&&$m->att
 ensure(empty($GLOBALS['locks']),'all handler locks released');
 echo "PASS: simulated module lifecycle, retry after startup, pairing preservation, push target, receiver not blocked during push, stale completion, watchdog and hook conflict.\n";
 
-// Real Tick calls in daily quiet window with deterministic time injection.
-$n=(new DateTimeImmutable('2026-12-27 05:02:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+// Integration with deterministic clock and real signed webhook calls.
+function feed($m,&$p,$wall,$mono,$over=[]){
+    $m->wall=$wall;$m->mono=$mono;
+    $p=array_replace($p,['seq'=>$p['seq']+1,'ts'=>$wall],$over);
+    $b=base64_encode(json_encode($p));
+    $sig=hash_hmac('sha256',$b,$m->attrs['Secret']);
+    ensure($m->Request('POST',json_encode(['p'=>$b,'sig'=>$sig]))[0]===200,'signed mock heartbeat');
+}
+$n=(new DateTimeImmutable('2026-12-27 04:45:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();$mono=10000;
 $m->props['QuietEnabled']=true;$m->props['QuietStart']='04:45';$m->props['QuietEnd']='05:30';
-$m->wall=$n;$m->mono=10000;
-$s=json_decode($m->attrs['State'],true);$s['lastSeen']=$n-360;$s['ts']=$n-360;$s['rxAt']=$n-360;$s['rxMono']=9640;$s['retryAt']=0;$s['offlineSent']=false;
-$m->attrs['State']=json_encode($s);$before=$GLOBALS['pushCalls'];
-$m->Tick();ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'quiet offline yellow but silent');
-$m->wall=$n+1680;$m->mono=11680;
-$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'persistent outage sends at 05:30');
+$m->attrs['State']=json_encode(jvhDefault($n));$p['seq']=0;
+feed($m,$p,$n,$mono);$before=$GLOBALS['pushCalls'];
+for($i=10;$i<=2690;$i+=10){$m->wall=$n+$i;$m->mono=$mono+$i;$m->Tick();}
+ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'quiet offline yellow but silent');
+$m->wall=$n+2700;$m->mono=$mono+2700;$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&$GLOBALS['lastTitle']==='HEIZOMAT OFFLINE','persistent outage sends at 05:30');
 $m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'one offline push per outage');
-$s=json_decode($m->attrs['State'],true);$s['alarm']=true;$s['due']=$n;$s['count']=0;$s['retryAt']=0;
-$s['rxMono']=12000;$s['rxAt']=$n;$s['lastSeen']=$n;$s['ts']=$n;
-$m->attrs['State']=json_encode($s);$m->wall=$n;$m->mono=12000;
-$m->Tick();ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'>Störung<'),'quiet alarm red but silent');
-$m->wall=$n+1680;$m->mono=13680;$m->Tick();
-ensure($GLOBALS['pushCalls']===$before+2,'persistent alarm sends when quiet ends');
+feed($m,$p,$n+2701,$mono+2701);$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Keine Störung'),'recovery without stale push');
+
+// A recovered connection precisely between reservation and transmission
+// must cancel the push in the actual module (not just pure helper).
+$m->props['QuietEnabled']=false;$start=$n+3600;$baseMono=$mono+3600;
+feed($m,$p,$start,$baseMono);
+for($i=10;$i<=290;$i+=10){$m->wall=$start+$i;$m->mono=$baseMono+$i;$m->Tick();}
+$before=$GLOBALS['pushCalls'];
+$GLOBALS['afterRx']=function()use($m,&$p,$start,$baseMono){
+    $state=json_decode($m->attrs['State'],true);
+    if($state['retryKind']!=='offline')return;
+    unset($GLOBALS['afterRx']);
+    feed($m,$p,$start+300,$baseMono+300);
+};
+$m->wall=$start+300;$m->mono=$baseMono+300;$m->Tick();
+ensure(!isset($GLOBALS['afterRx'])&&$GLOBALS['pushCalls']===$before,'fresh webhook between reservation and send prevents push');
+ensure(str_contains($m->values['Tile'],'Keine Störung'),'recovered green');
+// Brief technical warning and historical counter updates cannot trigger an automatic push.
+feed($m,$p,$start+360,$baseMono+360,['push_ok'=>0]);$m->Tick();
+feed($m,$p,$start+420,$baseMono+420,['push_ok'=>1,'alarms'=>1,'last_alarm'=>$start+390]);$m->Tick();
+ensure($GLOBALS['pushCalls']===$before,'no technical transient or retrospective auto-push');
+feed($m,$p,$start+480,$baseMono+480,['alarm'=>1,'alarms'=>2,'last_alarm'=>$start+480]);$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&$GLOBALS['lastTitle']==='HEIZOMAT STOERUNG','genuine stack alarm immediate');
+feed($m,$p,$start+540,$baseMono+540,['alarm'=>0]);$m->Tick();
+ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Keine Störung'),'alarm clears, no extra push');
 ensure(empty($GLOBALS['locks']),'quiet paths release locks');
-echo "PASS: module quiet integration, offline and actual alarm after end.\n";
+echo "PASS: full module integration, five checks, preflight recovery, quiet, real alarm and transient states.\n";

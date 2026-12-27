@@ -7,7 +7,10 @@ function jvhDefault($now) {
             'journalReset'=>false,'fw'=>'','remotePushCount'=>0,'count'=>0,'due'=>0,'missed'=>0,
             'offlineSent'=>false,'faultSent'=>false,'retryAt'=>0,'pushResult'=>'Noch keine Nachricht',
             'faultGeneration'=>0,'pushError'=>false,'rxAt'=>0,'rxMono'=>0,
-            'lastGapSeconds'=>0,'lastGapAt'=>0,'maxGapSeconds'=>0,'retryKind'=>'','alarmQuiet'=>false];
+            'lastGapSeconds'=>0,'lastGapAt'=>0,'maxGapSeconds'=>0,'retryKind'=>'','alarmQuiet'=>false,
+            'linkChecks'=>0,'linkFirst'=>0,'linkLast'=>0,'linkLatched'=>false,'rxVerified'=>false,
+            'faultMask'=>0,'faultFirst'=>0,'faultLast'=>0,'faultSampleAt'=>0,'faultSamples'=>0,
+            'lastPushKind'=>'','lastPushAt'=>0,'lastPushEvidence'=>''];
 }
 function jvhDecode($body,$secret,$now) {
     if (!is_string($body)||strlen($body)>2048||!preg_match('/^[a-f0-9]{64}$/D',$secret)) return null;
@@ -45,7 +48,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
         }
     }
     if ($quiet)jvhObserveQuiet($s);
-    $first=$s['lastSeen']===0;$oldAlarm=$s['alarm'];$oldFault=jvhFault($s);
+    $first=$s['lastSeen']===0;$oldAlarm=$s['alarm'];
     $increase=$first?0:max(0,$p['alarms']-$s['counter']);
     $counterReset=!$first&&$p['alarms']<$s['counter'];
     $newAlarm=(bool)$p['alarm'];
@@ -70,20 +73,16 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
         }
     }
     $s['lastSeen']=min($now,$p['ts']);
-    $s['rxAt']=$now;$s['rxMono']=$mono??0;
+    $s['rxAt']=$now;$s['rxMono']=$mono??0;$s['rxVerified']=true;
     $s['offlineSent']=false;
+    jvhResetLink($s);$s['linkLatched']=false;
     if ($s['retryKind']==='offline') {$s['retryAt']=0;$s['retryKind']='';}
     $s['counter']=$p['alarms'];$s['lastAlarm']=$p['last_alarm'];$s['alarm']=$newAlarm;$s['armed']=(bool)$p['armed'];
     $s['audio']=(bool)$p['audio'];$s['candidate']=(bool)$p['candidate'];$s['storage']=(bool)$p['storage'];
-    $s['pushOK']=(bool)$p['push_ok'];$s['journalOK']=(bool)$p['journal_ok']&&!$counterReset;
+    $s['pushOK']=(bool)$p['push_ok'];$s['journalOK']=(bool)$p['journal_ok'];
     $s['journalReset']=$s['journalReset']||$counterReset;
-    $s['journalOK']=$s['journalOK']&&!$s['journalReset'];
     $s['fw']=$p['fw'];$s['remotePushCount']=$p['push_count'];
-    if (!jvhFault($s))$s['faultSent']=false;
-    elseif ($first||!$oldFault) {
-        $s['faultGeneration']=($s['faultGeneration']+1)%2147483647;
-        $s['faultSent']=false;
-    }
+    jvhObserveFault($s,$mono??$now);
     return 'new';
 }
 function jvhAge($s,$now,$mono=null) {
@@ -91,16 +90,55 @@ function jvhAge($s,$now,$mono=null) {
     if ($mono!==null&&$s['rxMono']>0) return max(0,$mono-$s['rxMono']);
     return max(0,$now-($s['rxAt']?:$s['lastSeen']));
 }
+// The device normally sends every 60 s. A watchdog check is an observation
+// of missing authenticated heartbeats, not an active ping into the other VLAN.
+const JVH_CHECK_INTERVAL=60;
+const JVH_CHECK_MAX_GAP=100;
+const JVH_REQUIRED_CHECKS=5;
+const JVH_MIN_OFFLINE=300;
+const JVH_FRESH=120;
+function jvhTimeout($timeout) {return max(JVH_MIN_OFFLINE,min(900,$timeout));}
+function jvhResetLink(&$s) {
+    $changed=$s['linkChecks']!==0||$s['linkFirst']!==0||$s['linkLast']!==0;
+    $s['linkChecks']=0;$s['linkFirst']=0;$s['linkLast']=0;
+    return $changed;
+}
+function jvhObserveLink(&$s,$now,$timeout,$mono=null) {
+    $t=$mono??$now;
+    if (!$s['lastSeen']||jvhAge($s,$now,$mono)<JVH_CHECK_INTERVAL)return jvhResetLink($s);
+    // After shutdown, a large clock step, or a watchdog stall, one sample
+    // must not stand in for multiple checks. Restart the observation series.
+    if (!$s['linkChecks']||$t<$s['linkLast']||$t-$s['linkLast']>JVH_CHECK_MAX_GAP) {
+        $s['linkChecks']=1;$s['linkFirst']=$t;$s['linkLast']=$t;return true;
+    }
+    if ($t-$s['linkLast']<JVH_CHECK_INTERVAL)return false;
+    $s['linkChecks']=min(JVH_REQUIRED_CHECKS,$s['linkChecks']+1);
+    $s['linkLast']=$t;
+    if(jvhOffline($s,$now,$timeout,$mono))$s['linkLatched']=true;
+    return true;
+}
 function jvhOffline($s,$now,$timeout,$mono=null) {
-    return $s['lastSeen']>0&&jvhAge($s,$now,$mono)>=$timeout;
+    $t=$mono??$now;
+    return $s['lastSeen']>0&&jvhAge($s,$now,$mono)>=jvhTimeout($timeout)&&
+        $s['linkChecks']>=JVH_REQUIRED_CHECKS&&$s['linkLast']-$s['linkFirst']>=(JVH_REQUIRED_CHECKS-1)*JVH_CHECK_INTERVAL&&
+        $t>=$s['linkLast']&&$t-$s['linkLast']<=JVH_CHECK_MAX_GAP;
+}
+function jvhDisplayOffline($s,$now,$timeout,$mono=null) {
+    return jvhOffline($s,$now,$timeout,$mono)||($s['linkLatched']&&jvhAge($s,$now,$mono)>=jvhTimeout($timeout));
+}
+function jvhFresh($s,$now,$mono=null) {
+    return $s['rxVerified']&&$s['lastSeen']>0&&jvhAge($s,$now,$mono)+max(0,$s['rxAt']-$s['lastSeen'])<JVH_FRESH&&
+        ($mono===null||($s['rxMono']>0&&$mono>=$s['rxMono']));
 }
 // On migration or monotonic reset (host reboot), grant one full observation
 // interval, not an instant false outage. Persist once; normal ticks never reset it.
 function jvhNormalizeReception(&$s,$mono) {
     if (!$s['lastSeen']||$mono<=0)return false;
     if ($s['rxMono']>0&&$mono>=$s['rxMono'])return false;
-    $s['rxMono']=$mono;
-    if ($s['retryKind']==='offline') {$s['retryAt']=0;$s['retryKind']='';}
+    $s['rxMono']=$mono;$s['rxVerified']=false;
+    jvhResetLink($s);$s['linkLatched']=false;
+    jvhResetFault($s);
+    if ($s['retryKind']==='offline'||$s['retryKind']==='fault') {$s['retryAt']=0;$s['retryKind']='';}
     return true;
 }
 // Quiet hours are not a delivery queue for resolved incidents. Keep the
@@ -126,7 +164,47 @@ function jvhQuietAt($now,$start,$end,$enabled=true) {
     $m=(int)$local->format('G')*60+(int)$local->format('i');
     return $a<$b?($m>=$a&&$m<$b):($m>=$a||$m<$b);
 }
-function jvhFault($s) {return !$s['armed']||!$s['audio']||!$s['storage']||!$s['pushOK']||!$s['journalOK'];}
+function jvhFaultBits($s) {
+    return (!$s['armed']?1:0)|(!$s['audio']?2:0)|(!$s['storage']?4:0)|(!$s['pushOK']?8:0)|(!$s['journalOK']?16:0);
+}
+function jvhFault($s) {return jvhFaultBits($s)!==0;}
+function jvhResetFault(&$s) {
+    $s['faultMask']=0;$s['faultFirst']=0;$s['faultLast']=0;$s['faultSampleAt']=0;$s['faultSamples']=0;
+}
+function jvhObserveFault(&$s,$t) {
+    $bits=jvhFaultBits($s);
+    if (!$bits) {
+        jvhResetFault($s);$s['faultSent']=false;
+        if ($s['retryKind']==='fault') {$s['retryAt']=0;$s['retryKind']='';}
+        return;
+    }
+    $common=$bits&$s['faultMask'];
+    // Count only new signed samples. A gap without data cannot prove a
+    // continuously present technical fault; a changing fault must share a bit.
+    if (!$common||$t<$s['faultLast']||$t-$s['faultLast']>JVH_FRESH) {
+        jvhResetFault($s);
+        $s['faultMask']=$bits;$s['faultFirst']=$t;$s['faultLast']=$t;$s['faultSampleAt']=$t;$s['faultSamples']=1;
+        $s['faultGeneration']=($s['faultGeneration']+1)%2147483647;
+        $s['faultSent']=false;
+        if ($s['retryKind']==='fault') {$s['retryAt']=0;$s['retryKind']='';}
+        return;
+    }
+    $s['faultMask']=$common;$s['faultLast']=$t;
+    if ($t-$s['faultSampleAt']>=50) {
+        $s['faultSamples']=min(6,$s['faultSamples']+1);
+        $s['faultSampleAt']=$t;
+    }
+}
+function jvhFaultConfirmed($s,$now,$mono=null) {
+    return jvhFresh($s,$now,$mono)&&$s['faultSamples']>=5&&
+        $s['faultLast']-$s['faultFirst']>=JVH_MIN_OFFLINE&&($s['faultMask']&jvhFaultBits($s))!==0;
+}
+function jvhFaultText($mask) {
+    $r=[];
+    foreach ([1=>'nicht scharf',2=>'Mikrofon',4=>'Speicher',8=>'Pushover',16=>'Symcon-Journal'] as $bit=>$name)
+        if ($mask&$bit)$r[]=$name;
+    return implode(', ',$r);
+}
 function jvhInterval($n) {return $n<3?300:($n<10?1800:3600);}
 function jvhNormalizeClock(&$s,$now) {
     $changed=false;
@@ -142,10 +220,10 @@ function jvhNextPush($s,$now,$timeout,$mono=null,$quiet=false) {
     if ($quiet)return null;
     if (!$s['lastSeen']||$now<$s['retryAt'])return null;
     $offline=jvhOffline($s,$now,$timeout,$mono);
-    if ($s['alarm']&&$now>=$s['due'])return ['kind'=>'alarm','title'=>'HEIZOMAT STOERUNG','text'=>$offline?'Letzter bestaetigter Zustand: STOERUNG. Lebenszeichen fehlen; Anlage vor Ort pruefen.':'Heizomat-Stoerung erkannt bzw. noch nicht zurueckgesetzt.'];
-    if ($offline&&!$s['offlineSent'])return ['kind'=>'offline','title'=>'HEIZOMAT OFFLINE','text'=>'Keine aktuellen Lebenszeichen. M5Stack, Strom, Internet oder Symcon Connect pruefen.'];
-    if ($s['missed']>0&&!$offline)return ['kind'=>'missed','title'=>'HEIZOMAT NACHMELDUNG','text'=>$s['missed'].' weitere Stoerung(en) seit dem letzten empfangenen Zustand. Anlage pruefen.'];
-    if (!$offline&&jvhFault($s)&&!$s['faultSent'])return ['kind'=>'fault','title'=>'HEIZOMAT UEBERWACHUNG','text'=>'Ueberwachung beeintraechtigt (Scharfschaltung, Mikrofon, Speicher, Pushover oder Symcon-Journal).'];
+    if ($s['alarm']&&jvhFresh($s,$now,$mono)&&$now>=$s['due'])return ['kind'=>'alarm','title'=>'HEIZOMAT STOERUNG','text'=>'Heizomat-Stoerung erkannt bzw. noch nicht zurueckgesetzt.'];
+    if ($offline&&!$s['offlineSent'])return ['kind'=>'offline','title'=>'HEIZOMAT OFFLINE','text'=>'Seit mindestens '.jvhTimeout($timeout).' s kein neues signiertes Lebenszeichen; '.JVH_REQUIRED_CHECKS.' getrennte Pruefungen fehlgeschlagen. M5Stack, Strom, Internet oder Symcon Connect pruefen.'];
+    // Resolved incidents remain in diagnostic counters, never a new push.
+    if (!$offline&&jvhFaultConfirmed($s,$now,$mono)&&!$s['faultSent'])return ['kind'=>'fault','title'=>'HEIZOMAT UEBERWACHUNG','text'=>'Ueberwachung seit mindestens 5 Minuten beeintraechtigt: '.jvhFaultText($s['faultMask']).'.'];
     return null;
 }
 function jvhPushResult(&$s,$job,$ok,$now) {
@@ -165,7 +243,7 @@ function jvhReserve(&$s,$now,$timeout,$mono=null,$quiet=false) {
     $job['reservedAt']=$now+60;
     $job['counter']=$s['counter'];$job['lastAlarm']=$s['lastAlarm'];
     $job['count']=$s['count'];$job['due']=$s['due'];$job['missed']=$s['missed'];
-    $job['lastSeen']=$s['lastSeen'];$job['rxAt']=$s['rxAt'];$job['rxMono']=$s['rxMono'];$job['seq']=$s['seq'];$job['boot']=$s['boot'];$job['faultGeneration']=$s['faultGeneration'];
+    $job['lastSeen']=$s['lastSeen'];$job['rxAt']=$s['rxAt'];$job['rxMono']=$s['rxMono'];$job['seq']=$s['seq'];$job['boot']=$s['boot'];$job['faultGeneration']=$s['faultGeneration'];$job['faultMask']=$s['faultMask'];
     $s['retryAt']=$job['reservedAt'];$s['retryKind']=$job['kind'];
     return $job;
 }
@@ -178,11 +256,17 @@ function jvhSameReception($s,$job) {
 function jvhCanSend($s,$job,$now,$timeout,$mono=null,$quiet=false) {
     if ($quiet||$s['retryAt']!==$job['reservedAt']||$s['retryKind']!==$job['kind'])return false;
     if ($job['kind']==='offline')return !$s['offlineSent']&&jvhSameReception($s,$job)&&jvhOffline($s,$now,$timeout,$mono);
-    if ($job['kind']==='alarm')return $s['alarm']&&$s['counter']===$job['counter']&&
+    if ($job['kind']==='alarm')return jvhFresh($s,$now,$mono)&&$s['alarm']&&$s['counter']===$job['counter']&&
         $s['lastAlarm']===$job['lastAlarm']&&$s['count']===$job['count']&&$s['due']===$job['due'];
-    if ($job['kind']==='fault')return !jvhOffline($s,$now,$timeout,$mono)&&jvhFault($s)&&
-        !$s['faultSent']&&$s['faultGeneration']===$job['faultGeneration'];
-    return $job['kind']==='missed'&&$s['missed']>0;
+    if ($job['kind']==='fault')return !jvhOffline($s,$now,$timeout,$mono)&&jvhFaultConfirmed($s,$now,$mono)&&
+        !$s['faultSent']&&$s['faultGeneration']===$job['faultGeneration']&&$s['faultMask']===$job['faultMask'];
+    return false;
+}
+function jvhEvidence($s,$job,$now,$timeout,$mono=null) {
+    $age=jvhAge($s,$now,$mono);
+    if ($job['kind']==='offline')return 'Empfangsluecke '.$age.' s; '.$s['linkChecks'].' Pruefungen ueber '.($s['linkLast']-$s['linkFirst']).' s; Schwelle '.jvhTimeout($timeout).' s';
+    if ($job['kind']==='fault')return jvhFaultText($s['faultMask']).'; '.$s['faultSamples'].' signierte Stichproben ueber '.($s['faultLast']-$s['faultFirst']).' s';
+    return 'Aktiver, vom Stack bestaetigter Alarm #'.$s['counter'].'; Lebenszeichen '.$age.' s alt';
 }
 function jvhCancel(&$s,$job) {
     if ($s['retryAt']!==$job['reservedAt']||$s['retryKind']!==$job['kind'])return false;
@@ -197,8 +281,8 @@ function jvhComplete(&$s,$job,$ok,$now,$timeout,$mono=null) {
         $s['lastAlarm']!==$job['lastAlarm']||$s['count']!==$job['count']||$s['due']!==$job['due'])) {
         $s['retryAt']=0;$s['retryKind']='';return false;
     }
-    if (($kind==='offline'&&(!jvhOffline($s,$now,$timeout,$mono)||!jvhSameReception($s,$job)))||
-        ($kind==='fault'&&(!jvhFault($s)||jvhOffline($s,$now,$timeout,$mono)||$s['faultGeneration']!==$job['faultGeneration']))) {
+    if (($kind==='offline'&&(!jvhSameReception($s,$job)||(!$ok&&!jvhOffline($s,$now,$timeout,$mono))))||
+        ($kind==='fault'&&(!jvhFault($s)||jvhOffline($s,$now,$timeout,$mono)||$s['faultGeneration']!==$job['faultGeneration']||$s['faultMask']!==$job['faultMask']))) {
         $s['retryAt']=0;$s['retryKind']='';return false;
     }
     if ($kind==='missed'&&$ok) {
@@ -210,9 +294,11 @@ function jvhComplete(&$s,$job,$ok,$now,$timeout,$mono=null) {
 }
 function jvhStatus($s,$now,$timeout,$mono=null) {
     if (!$s['lastSeen'])return 'WARTE AUF ERSTES LEBENSZEICHEN';
-    if (jvhOffline($s,$now,$timeout,$mono))return $s['alarm']?'OFFLINE - letzter Zustand STOERUNG':'OFFLINE - aktueller Zustand unbekannt';
+    if (jvhDisplayOffline($s,$now,$timeout,$mono))return $s['alarm']?'OFFLINE - letzter Zustand STOERUNG':'OFFLINE - aktueller Zustand unbekannt';
     if ($s['alarm'])return 'HEIZOMAT STOERUNG';
-    if (jvhFault($s))return 'UEBERWACHUNG BEEINTRAECHTIGT';
+    if (jvhFaultConfirmed($s,$now,$mono))return 'UEBERWACHUNG BEEINTRAECHTIGT';
+    if (jvhFault($s))return 'TECHNISCHER STATUS WIRD GEPRUEFT';
+    if ($s['linkChecks'])return 'LEBENSZEICHEN UEBERFAELLIG - PRUEFUNG LAEUFT';
     if ($s['candidate'])return 'VERDACHT - Ton wird geprueft';
     return 'KEIN BESTAETIGTER STOERUNGSTON';
 }
