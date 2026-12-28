@@ -36,6 +36,24 @@ int main(){
  assert(b.tick(86404000,false,true,true)==R::CONNECT);
  R c;assert(c.tick(0,false,false,true)==R::NONE);
  assert(c.tick(86400000,false,false,true)==R::NONE);
+ // Connected, but repeated HTTPS transport failures or no NTP. Never
+ // reset on HTTP errors or short transients, and limit opportunistic repairs.
+ TransportRecovery tr;tr.link(1000,true);
+ tr.result(1000,-1);tr.result(61000,-1);tr.result(121000,-5);
+ assert(!tr.due(180999,true));assert(tr.due(181000,true));
+ tr.result(181001,403);assert(!tr.due(181002,true));
+ tr.result(200000,-1001);assert(tr.errors()==0);
+ tr.result(210000,-1);tr.result(270000,-1);tr.result(390000,-11);
+ assert(tr.due(390000,true));
+ R force;assert(force.tick(390000,true,true,false,true)==R::NONE);
+ assert(force.tick(390001,true,true,true,true)==R::RESET_RADIO);
+ tr.repaired(390001);tr.link(390002,false);tr.link(391001,true);
+ assert(force.tick(391001,false,true,true)==R::RESUME_RADIO);
+ tr.result(400000,-1);tr.result(500000,-1);tr.result(600000,-1);
+ assert(!tr.due(700000,true));assert(tr.due(1290001,true));
+ TransportRecovery clock;clock.link(1,true);
+ assert(!clock.due(300000,false));assert(clock.due(300001,false));
+ assert(!clock.due(300001,true));
  // Valid static network (documentation-only simulated subnet).
  FixedNetwork n{};strcpy(n.ssid,"example");
  n.ip={{192,0,2,45}};n.mask={{255,255,255,0}};
@@ -48,5 +66,5 @@ int main(){
  invalid=n;invalid.dns1={{0,0,0,0}};assert(!invalid.valid());
  invalid=n;invalid.magic=0;assert(!invalid.valid());
  invalid=n;memset(invalid.ssid,'A',sizeof invalid.ssid);assert(!invalid.valid());
- printf("PASS: cold start, 30s retries, 120s recovery, transfer guard, 24h outage, reconnect, static network validation (%u radio resets, %u resumes, %u attempts)\\n",resets,resumes,connects);
+ printf("PASS: cold start, 30s retries, 120s recovery, transfer guard, 24h outage, reconnect, transport and static network validation (%u radio resets, %u resumes, %u attempts)\\n",resets,resumes,connects);
 }
