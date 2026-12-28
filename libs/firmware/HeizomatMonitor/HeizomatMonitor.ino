@@ -10,6 +10,7 @@
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <atomic>
 #include <time.h>
 #include "DeviceConfig.h"
@@ -86,6 +87,9 @@ int lastHttp=0;
 String pushStatus="Noch kein Versand";
 hm::FixedNetwork fixedNetwork;
 hm::WifiRecovery wifiRecovery;
+hm::TransportRecovery transportRecovery;
+bool hardwareWatchdogOK=false;
+uint32_t transportRepairs=0;
 bool wifiConfigApplied=false,fixedApplied=false,networkStorageFault=false,restoreAP=false,disableFixedPending=false;
 uint32_t wifiAttempts=0,wifiRadioResets=0,wifiDisconnects=0;
 uint64_t nextAutoAP=0;
@@ -107,6 +111,17 @@ bool writeNetwork(const hm::FixedNetwork& v){
  return nvs.getBytes("netcfg",&check,sizeof check)==sizeof check&&memcmp(&v,&check,sizeof v)==0;
 }
 uint64_t ms(){return uint64_t(esp_timer_get_time()/1000);}
+void startHardwareWatchdog(){
+ esp_task_wdt_config_t w{};w.timeout_ms=90000;w.idle_core_mask=(1u<<portNUM_PROCESSORS)-1;w.trigger_panic=true;
+ esp_err_t e=esp_task_wdt_init(&w);
+ if(e==ESP_ERR_INVALID_STATE)e=esp_task_wdt_reconfigure(&w);
+ if(e==ESP_OK){if(esp_task_wdt_status(nullptr)!=ESP_OK)e=esp_task_wdt_add(nullptr);}
+ hardwareWatchdogOK=e==ESP_OK;
+}
+void petMain(){
+ mainBeatSec.store(uint32_t(ms()/1000));
+ if(hardwareWatchdogOK&&esp_task_wdt_reset()!=ESP_OK)hardwareWatchdogOK=false;
+}
 uint32_t epoch(){time_t t=time(nullptr);return t>=time_t(validEpoch)?uint32_t(t):0;}
 AudioStatus snapshot(){portENTER_CRITICAL(&sharedMux);AudioStatus x=shared;portEXIT_CRITICAL(&sharedMux);return x;}
 void publish(const AudioStatus& x){portENTER_CRITICAL(&sharedMux);shared=x;portEXIT_CRITICAL(&sharedMux);}
@@ -455,7 +470,7 @@ hm::SymState symSnapshot(){
  s.armed=cfg.armed;s.alarm=cfg.armed&&(a.active||outbox.incidentActive||latestIncident.load());
  s.candidate=cfg.armed&&!s.alarm&&(a.qualifyingMs>0||a.count>0);
  s.audio=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- s.storage=nvsOK&&!storageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle;
+ s.storage=nvsOK&&!storageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle&&hardwareWatchdogOK;
  s.pushOK=!deliveryDegraded&&pushHandle&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
 }
@@ -495,6 +510,7 @@ void sendOne(){
  uint64_t t=ms();
  PushResult r;
  if(pushResults&&xQueueReceive(pushResults,&r,0)==pdTRUE){
+  transportRecovery.result(t,r.code);
   if(r.sym){
    if(!symInFlight||r.id!=symSeq){symStatus="Interner Symcon-Queue-Konflikt";saveOutbox();ESP.restart();return;}
    symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
@@ -590,7 +606,7 @@ hm::PanelView currentPanel(){
  p.alarm=a.active||outbox.incidentActive||latestIncident.load();
  p.qualifying=a.qualifyingMs>0||a.count>0;
  p.audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- p.servicesReady=!storageFault&&!deliveryDegraded&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&(t<180000||!symSchedule.stale(t))))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
+ p.servicesReady=hardwareWatchdogOK&&!storageFault&&!deliveryDegraded&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&(t<180000||!symSchedule.stale(t))))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
    wifiReady()&&epoch()!=0&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  p.restarting=restarting||otaStarted;
  return hm::panelView(p);
@@ -660,7 +676,7 @@ hm::LedState statusLedState(){
  bool audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
  bool online=wifiReady()&&epoch()!=0&&(!symCfg.enabled||(symConfigOK&&!symSchedule.stale(t)));
  bool starting=t<3000||restarting||otaStarted;
- bool technical=cfg.armed&&(!audioLive||storageFault||networkStorageFault||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK));
+ bool technical=cfg.armed&&(!hardwareWatchdogOK||!audioLive||storageFault||networkStorageFault||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK));
  return hm::ledState(starting,cfg.armed,alarm,online,technical,a.qualifyingMs>0||a.count>0);
 }
 void updateStatusLed(){
@@ -687,6 +703,7 @@ String report(){
  s+="IP-Modus: "+String(disableFixedPending?"DHCP beim naechsten Funk-/Geraeteneustart":(fixedApplied?"Statisch aktiv":(fixedWanted()?"Statisch gespeichert; ab naechstem Funk-/Geraeteneustart":"DHCP")))+" / feste IP: "+(fixedWanted()?addressOf(fixedNetwork.ip).toString():String("-"))+" / Netzwerkspeicherfehler: "+boolText(networkStorageFault)+"\n";
  s+="WLAN-Verbindungsversuche: "+String(wifiAttempts)+" / Abbrueche: "+String(wifiDisconnects)+" / Funk-Neustarts: "+String(wifiRadioResets)+" / Reset-Grund: "+String(int(esp_reset_reason()))+"\n";
  s+="LED: "+String(hm::ledName(statusLedState()))+"\n";
+ s+="Hardware-Task-Watchdog: "+boolText(hardwareWatchdogOK)+" / Transportfehler: "+String(transportRecovery.errors())+" / zusaetzliche Funkreparaturen: "+String(transportRepairs)+"\n";
  s+="Push-Folge: 5 / 5 / 5 min, danach bis Push 10 alle 30 min, anschliessend alle 60 min ohne Limit\n";
  s+="Pushs im aktuellen Alarm (API angenommen): "+String(outbox.series.accepted)+"; ";
  if(!outbox.incidentActive)s+="keine aktive Folge\n";
@@ -940,8 +957,9 @@ void manageWifi(){
    if(!buttonHandled&&t>=buttonDown&&t-buttonDown>=3000&&!wifiRecovery.paused()){buttonHandled=true;startAP();}
  }else{buttonDown=0;buttonHandled=false;}
  if(apOn&&t>=apUntil&&!wifiRecovery.paused()){WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);apOn=false;}
- bool connected=wifiReady();
+ bool connected=wifiReady();transportRecovery.link(t,connected);
  if(connected&&!wasConnected){
+  if(!otaStarted&&!restarting)web.begin(); // Rebind after netif/socket loss.
   symSchedule.reconnect(t);
   if(!backoffServer&&deliveryDegraded)nextSend=std::min(nextSend,t+2000);
   configTime(0,0,"pool.ntp.org","time.cloudflare.com");Serial.printf("LAN-Adresse: %s\n",WiFi.localIP().toString().c_str());}
@@ -955,10 +973,13 @@ void manageWifi(){
  }
  wasConnected=connected;
  // Never cycle the radio during an OTA transfer, a running network send or shutdown.
- auto action=wifiRecovery.tick(t,connected,cfg.ssid[0]!=0,!otaStarted&&!restarting&&!inFlight&&!symInFlight);
+ bool transportDue=connected&&transportRecovery.due(t,epoch()!=0);
+ auto action=wifiRecovery.tick(t,connected,cfg.ssid[0]!=0,!otaStarted&&!restarting&&!inFlight&&!symInFlight,transportDue);
  if(action==hm::WifiRecovery::CONNECT)startStation();
  else if(action==hm::WifiRecovery::RESET_RADIO){
   ++wifiRadioResets;wifiConfigApplied=false;fixedApplied=false;
+  if(transportDue){++transportRepairs;transportRecovery.repaired(t);}
+  web.stop();
   restoreAP=apOn&&t<apUntil;apOn=false;
   WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);
   Serial.println("WLAN ohne Verbindung: Funkmodul neu gestartet; Audio bleibt aktiv.");
@@ -966,7 +987,7 @@ void manageWifi(){
   // The protected setup AP is restored only for the remaining original session.
   if(restoreAP&&t<apUntil){WiFi.mode(WIFI_AP_STA);apOn=WiFi.softAP(apName.c_str(),cfg.admin);}
   if(restoreAP&&!apOn&&t<apUntil){autoAPUsed=false;nextAutoAP=t+30000;}
-  restoreAP=false;startStation();
+  restoreAP=false;startStation();web.begin();
  }
 }
 // Independent supervisor catches main-task stalls (including slow/blocked HTTP).
@@ -1003,7 +1024,7 @@ void otaUpload(){
   // Exact declared size; ESP-IDF validates the complete app at activation.
   otaStarted=Update.begin(length,U_FLASH);otaLastWrite=ms();
  }else if(u.status==UPLOAD_FILE_WRITE&&otaStarted){
-  mainBeatSec.store(uint32_t(ms()/1000));otaLastWrite=ms();
+  petMain();otaLastWrite=ms();
   if(!hm::updateAllowed(otaReadiness())||!otaImage.append(u.buf,u.currentSize)||Update.write(u.buf,u.currentSize)!=u.currentSize)abortOTA();
  }else if(u.status==UPLOAD_FILE_END&&otaStarted){
   otaReady=otaImage.complete()&&hm::updateAllowed(otaReadiness());if(!otaReady)abortOTA();
@@ -1032,10 +1053,11 @@ void serialHealth(){
  unsigned(s.storageOK),unsigned(s.tasksReady),unsigned(s.alarm),unsigned(s.qualifying),unsigned(esp_ota_get_next_update_partition(nullptr)!=nullptr),running?(unsigned long)running->address:0UL,unsigned(outbox.count),WiFi.localIP().toString().c_str());
 }
 void setup(){
+ startHardwareWatchdog();petMain();
  Serial.begin(115200);rgbLedWriteOrdered(LED_PIN,LED_COLOR_ORDER_GRB,38,24,0);delay(700);pinMode(BTN,INPUT_PULLUP);
  WiFi.persistent(false);WiFi.mode(WIFI_STA);
  loadState();readNetwork();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
- mainBeatSec.store(uint32_t(ms()/1000));
+ petMain();
  notices=xQueueCreate(32,sizeof(hm::Notice));
  pushJobs=xQueueCreate(1,sizeof(NetJob));pushResults=xQueueCreate(1,sizeof(PushResult));
  if(pushJobs&&pushResults&&xTaskCreatePinnedToCore(pushTask,"hm_push",18432,nullptr,1,&pushHandle,0)!=pdPASS)pushHandle=nullptr;
@@ -1055,10 +1077,10 @@ void setup(){
  Serial.println("Taste 3 Sekunden halten fuer Einrichtung. Serieller Befehl: report");
 }
 void loop(){
- mainBeatSec.store(uint32_t(ms()/1000));
+ petMain();
  manageWifi();
  updateStatusLed();
- web.handleClient();
+ if(!wifiRecovery.paused())web.handleClient();
  if(otaStarted&&ms()-otaLastWrite>15000)abortOTA();
  drainNotices();
  manageReminder();
