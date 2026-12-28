@@ -7,13 +7,23 @@ struct LedColor {
 };
 enum class LedState:uint8_t {Boot,Normal,Disconnected,Alarm,AlarmDisconnected,Technical,TechnicalDisconnected,Unarmed,Suspect};
 inline LedState ledState(bool starting,bool armed,bool alarm,bool online,bool technical,bool suspect){
- if(armed&&alarm)return online?LedState::Alarm:LedState::AlarmDisconnected;
+ if(alarm&&armed)return online?LedState::Alarm:LedState::AlarmDisconnected;
  if(starting)return LedState::Boot;
  if(technical)return online?LedState::Technical:LedState::TechnicalDisconnected;
  if(!online)return LedState::Disconnected;
  if(!armed)return LedState::Unarmed;
  if(suspect)return LedState::Suspect;
  return LedState::Normal;
+}
+// A stalled main task must not leave the previous green indication
+// latched. Preserve any confirmed alarm even while reporting is impaired.
+inline LedState supervisedLed(LedState desired,bool stale,bool newAlarm){
+ if(stale){
+  if(newAlarm||desired==LedState::Alarm||desired==LedState::AlarmDisconnected)return LedState::AlarmDisconnected;
+  return LedState::TechnicalDisconnected;
+ }
+ if(newAlarm&&(desired!=LedState::Alarm&&desired!=LedState::AlarmDisconnected))return LedState::AlarmDisconnected;
+ return desired;
 }
 inline const char* ledName(LedState s){
  switch(s){
