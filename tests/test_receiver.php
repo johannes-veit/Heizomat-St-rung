@@ -183,3 +183,14 @@ jvhPushResult($s,['kind'=>'fault'],false,$n+10);
 ck(!jvhRetryReady($s,'alarm',$n+11)&&!jvhRetryReady($s,'fault',$n+11),'independent retry limits');
 ck(jvhRetryReady($s,'alarm',$n+60)&&!jvhRetryReady($s,'fault',$n+60),'independent expiry');
 echo "PASS: historical alarm time rollback and independent retries.\n";
+
+// Diagnostics must distinguish failures without changing the authentication gate.
+$p=baseFrame($n);$p['seq']=1;$b=base64_encode(json_encode($p));$sig=hash_hmac('sha256',$b,$key);$body=json_encode(['p'=>$b,'sig'=>$sig]);
+$why=null;
+ck(jvhDecode($body,$key,$n,$why)!==null&&$why==='OK','accepted reason');
+ck(jvhDecode($body,str_repeat('b',64),$n,$why)===null&&str_contains($why,'HMAC'),'wrong key distinguished');
+ck(jvhDecode($body,$key,$n+3600,$why)===null&&str_contains($why,'-3600 s'),'signed clock delta');
+ck(jvhDecode($body,str_repeat('b',64),$n+3600,$why)===null&&!str_contains($why,'3600'),'unverified clock never logged');
+ck(jvhDecode('{}',$key,$n,$why)===null&&str_contains($why,'Envelope'),'invalid envelope distinguished');
+ck(jvhDecode($body,'',$n,$why)===null&&str_contains($why,'Empfaenger-Schluessel'),'bad configured key distinguished');
+echo "PASS: local authentication rejection diagnostics; HTTP gate unchanged.\n";

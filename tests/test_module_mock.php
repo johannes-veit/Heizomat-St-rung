@@ -252,3 +252,9 @@ feed($m,$p,$n+370,30370,['alarm'=>1,'alarms'=>1,'last_alarm'=>$n+370]);
 ensure($m->timers['Reception']===1000,'real alarm schedules event, not five-minute polling delay');
 $m->Reception();ensure($GLOBALS['pushCalls']===$before+2,'real alarm immediately handled');
 echo "PASS: sparse watchdog, one-shot events, missing-heartbeat deadline and immediate alarm.\n";
+
+// Local detailed diagnostics, unchanged generic HTTP response and no secret output.
+$m->Request('POST','{}');$d=$m->GetReceiveDiagnostic();
+ensure(str_contains($d,'Envelope')&&!str_contains($d,$secret)&&str_contains($d,'Offline-Push bereits angenommen'),'safe live diagnostic');
+ensure($m->response===[403,['error'=>'authentication']],'generic response unchanged');
+echo "PASS: sanitized live receiver diagnostic.\n";

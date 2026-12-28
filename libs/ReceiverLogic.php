@@ -14,25 +14,43 @@ function jvhDefault($now) {
             'logicVersion'=>9,'retryAlarmAt'=>0,'retryOfflineAt'=>0,'retryFaultAt'=>0,'lastAttemptAt'=>0,'lastAttemptKind'=>'','lastAttemptResult'=>'',
             'lastWatchdogAt'=>0,'lastWatchdogMono'=>0,'maxWatchdogGap'=>0];
 }
-function jvhDecode($body,$secret,$now) {
-    if (!is_string($body)||strlen($body)>2048||!preg_match('/^[a-f0-9]{64}$/D',$secret)) return null;
+function jvhDecode($body,$secret,$now,&$reason=null) {
+    // Detailed rejection reason is LOCAL only; the HTTP response stays generic.
+    // Never log a body, signature, key or unverified payload values.
+    $reason='Empfaenger-Schluessel ungueltig';
+    if (!preg_match('/^[a-f0-9]{64}$/D',$secret))return null;
+    $reason='Request-Body fehlt oder zu gross';
+    if (!is_string($body)||strlen($body)>2048)return null;
     $e=json_decode($body,true);
+    $reason='JSON-Envelope oder Signaturformat ungueltig';
     if (!is_array($e)||count($e)!==2||!isset($e['p'],$e['sig'])||!is_string($e['p'])||!is_string($e['sig'])||
         strlen($e['p'])>700||!preg_match('/^[a-f0-9]{64}$/D',$e['sig'])) return null;
+    $reason='HMAC-Signatur stimmt nicht ueberein';
     if (!hash_equals(hash_hmac('sha256',$e['p'],$secret),$e['sig'])) return null;
+    $reason='Signierter Payload: Base64 ungueltig';
     $raw=base64_decode($e['p'],true);
     if ($raw===false||strlen($raw)>512||base64_encode($raw)!==$e['p'])return null;
+    $reason='Signierter Payload: Schema/Geraet/Firmware/Boot ungueltig';
     $p=json_decode($raw,true);
     if (!is_array($p)||count($p)!==16||($p['v']??null)!==1||($p['device']??'')!=='heizomat'||
         !is_string($p['boot']??null)||!preg_match('/^[a-f0-9]{16}$/D',$p['boot'])||
         !is_string($p['fw']??null)||!preg_match('/^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-RC[0-9]{1,3})?$/D',$p['fw']))return null;
-    foreach (['seq','ts','alarms','last_alarm','push_count'] as $k)
+    foreach (['seq','ts','alarms','last_alarm','push_count'] as $k) {
+        $reason='Signierter Payload: Zahlenfeld '.$k.' ungueltig';
         if (!isset($p[$k])||!is_int($p[$k])||$p[$k]<0||$p[$k]>4294967295)return null;
-    foreach (['armed','alarm','candidate','audio','storage','push_ok','journal_ok'] as $k)
+    }
+    foreach (['armed','alarm','candidate','audio','storage','push_ok','journal_ok'] as $k) {
+        $reason='Signierter Payload: Statusfeld '.$k.' ungueltig';
         if (!isset($p[$k])||!is_int($p[$k])||($p[$k]!==0&&$p[$k]!==1))return null;
-    if (!$p['seq']||!$p['ts']||abs($now-$p['ts'])>180||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate']))return null;
+    }
+    $reason='Signierter Payload: Sequenz, Zeit oder Alarmstatus ungueltig';
+    if (!$p['seq']||!$p['ts']||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate']))return null;
+    if(abs($now-$p['ts'])>180){
+        // HMAC already verified: only now disclose a bounded signed clock offset locally.
+        $reason='Signierter Zeitstempel ausserhalb 180 s; Stack minus Symcon: '.($p['ts']-$now).' s';return null;
+    }
     // last_alarm is historical metadata, not the signed snapshot's freshness.
-    // An NTP correction can validly make the historical value later than ts.
+    $reason='OK';
     return ['frame'=>$p,'sig'=>$e['sig'],'ack'=>hash_hmac('sha256','ack:'.$e['sig'],$secret)];
 }
 // Returns new, duplicate or stale. Duplicate is ACKed but cannot refresh heartbeat.

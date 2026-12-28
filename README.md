@@ -1,10 +1,14 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 9. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## RC4: Symcon Connect TLS
 
 Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem öffentlichen Mozilla-Systemtruststore. Pushover-Truststore unverändert. TLS-Fehlercode im Diagnosebericht und verlängerte Connect-Handshake-Frist; HTTPS-Zertifikats- und HMAC-Prüfung bleiben verpflichtend. Keine Konfigurations-/NVS-Änderung; OTA-App für vorhandenes RC3. Die konkrete Live-Verbindung ist nach dem Update zu prüfen.
+
+## Build 10: gezielte HTTP-403-Diagnose
+
+Lokal getrennte Ablehnungsgründe für Empfangsschlüssel, JSON-Envelope, HMAC, signiertes Schema und Uhrzeit. Bei gültiger HMAC-Signatur zeigt eine abgelehnte Uhrzeit auch die Zeitabweichung an. HTTP-Antwort bleibt generisch; keine Schlüssel, Signaturen oder Payloads werden protokolliert. `JVH_GetReceiveDiagnostic(InstanzID)` liefert den aktuellen, bereinigten Empfangsstatus und den Offline-Push-Status ohne Änderungen an der Konfiguration. RC6 bleibt unverändert.
 
 ## Build 9 / RC6: ereignisgesteuerte Überwachung mit wenig Polling
 

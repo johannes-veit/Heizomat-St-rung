@@ -26,6 +26,7 @@ class JVHeizomat extends IPSModuleStrict
         $this->RegisterAttributeInteger('HookControlID',0);
         $this->RegisterAttributeInteger('HookRepairAt',0);
         $this->RegisterAttributeString('LastHookResult','Noch kein POST empfangen');
+        $this->RegisterAttributeInteger('LastHookAt',0);
         $this->RegisterVariableString('Tile','Heizomat',['PRESENTATION'=>VARIABLE_PRESENTATION_WEB_CONTENT,'HTML_TYPE'=>0,'PADDING'=>true],0);
         if ($this->RegisterVariableString('Status','Diagnose: Status',[],10)) IPS_SetHidden($this->GetIDForIdent('Status'),true);
         if ($this->RegisterVariableBoolean('Online','Diagnose: Online',[],20)) IPS_SetHidden($this->GetIDForIdent('Online'),true);
@@ -217,7 +218,7 @@ class JVHeizomat extends IPSModuleStrict
             ' | Technische Prüfung: '.$s['faultSamples'].' Stichproben, '.jvhFaultText($s['faultMask']).
             ' | Historischer Journal-Zählerreset: '.($s['journalReset']?'JA':'nein').
             ' | Watchdog: '.$format($s['lastWatchdogAt']).', max. Abstand '.$s['maxWatchdogGap'].' s'.
-            ' | Letzter WebHook: '.$this->ReadAttributeString('LastHookResult').
+            ' | Letzter WebHook: '.$format($this->ReadAttributeInteger('LastHookAt')).' '.$this->ReadAttributeString('LastHookResult').
             ' | Ruhezeit: '.($this->QuietAt($now)?'AKTIV – automatische Symcon-Pushs pausiert':'inaktiv'));
         $this->JvhSetChanged('NotificationDiagnostic',($s['lastPushKind']===''?'Noch kein automatischer Push protokolliert':
             $format($s['lastPushAt']).' | '.$s['lastPushKind'].' | '.$s['lastPushEvidence']).
@@ -289,8 +290,9 @@ class JVHeizomat extends IPSModuleStrict
         if (($_SERVER['REQUEST_METHOD']??'')!=='POST') {$this->JvhReply(405,['error'=>'method']);return;}
         $body=$this->JvhReadHookBody();
         $now=$this->JvhWall();
-        $decoded=jvhDecode($body,$this->ReadAttributeString('Secret'),$now);
-        if (!$decoded) {$this->WriteAttributeString('LastHookResult','POST abgelehnt: Signatur, Format oder Zeitfenster');$this->JvhReply(403,['error'=>'authentication']);return;}
+        $this->WriteAttributeInteger('LastHookAt',$now);
+        $reason=null;$decoded=jvhDecode($body,$this->ReadAttributeString('Secret'),$now,$reason);
+        if (!$decoded) {$this->WriteAttributeString('LastHookResult','POST abgelehnt: '.$reason);$this->JvhReply(403,['error'=>'authentication']);return;}
         if (!IPS_SemaphoreEnter($this->LockName(),1000)) {$this->JvhReply(503,['error'=>'busy']);return;}
         try {
             $s=$this->ReadState();
@@ -509,6 +511,28 @@ class JVHeizomat extends IPSModuleStrict
             $this->PaintCurrent();
             return $ok;
         } finally{IPS_SemaphoreLeave($lock);}
+    }
+
+    public function GetReceiveDiagnostic(): string
+    {
+        $format=static fn(int $t): string=>$t?(new DateTimeImmutable('@'.$t))->setTimezone(new DateTimeZone('Europe/Berlin'))->format('d.m.Y H:i:s'):'noch keine';
+        $now=$this->JvhWall();$mono=$this->JvhMono();
+        $out=['Symcon-Zeit: '.$format($now),'Letzter POST: '.$format($this->ReadAttributeInteger('LastHookAt')),
+            'POST-Ergebnis: '.$this->ReadAttributeString('LastHookResult'),
+            'Empfaenger bereit: '.($this->ReadAttributeBoolean('HookReady')?'JA':'NEIN'),
+            'Empfangsspeicher fehlerhaft: '.($this->ReadAttributeBoolean('StateFault')?'JA':'NEIN')];
+        if(!IPS_SemaphoreEnter($this->LockName(),1000))return implode("\n",$out)."\nEmpfang beschaeftigt";
+        try {
+            $s=$this->ReadState();
+            $out[]='Letzter gueltiger Empfang: '.$format($s['rxAt']?:$s['lastSeen']);
+            $out[]='Firmware zuletzt empfangen: '.$s['fw'];
+            $out[]='Offline bestaetigt: '.(jvhOffline($s,$now,$this->TimeoutSeconds(),$mono)?'JA':'NEIN');
+            $out[]='Offline-Push bereits angenommen fuer diese Episode: '.($s['offlineSent']?'JA':'NEIN');
+            $out[]='Push-Ruhezeit aktiv: '.($this->QuietAt($now)?'JA':'NEIN');
+            $out[]='Letzter Push-Versuch: '.$format($s['lastAttemptAt']).' '.$s['lastAttemptKind'].' '.$s['lastAttemptResult'];
+        }catch(Throwable $e){$out[]='Empfangszustand nicht lesbar';}
+        finally{IPS_SemaphoreLeave($this->LockName());}
+        return implode("\n",$out);
     }
 
     public function GetPairingCode(): string
