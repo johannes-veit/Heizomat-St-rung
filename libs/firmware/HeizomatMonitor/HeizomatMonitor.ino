@@ -1,4 +1,4 @@
-// HEIZOMAT MONITOR 0.2.5 RC7 - AtomS3U K125. Additional alarm only.
+// HEIZOMAT MONITOR 0.2.5 RC8 - AtomS3U K125. Additional alarm only.
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <WiFi.h>
@@ -11,6 +11,7 @@
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_attr.h>
 #include <atomic>
 #include <time.h>
 #include "DeviceConfig.h"
@@ -22,11 +23,12 @@
 #include "SymconCore.h"
 #include "WifiRecovery.h"
 #include "LedStatus.h"
-#include <esp32-hal-rgb-led.h>
+#include <esp32-hal-rmt.h>
+#include "ProcessSafety.h"
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC7";
+constexpr const char* VERSION="0.2.5-RC8";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41,LED_PIN=35;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -37,7 +39,7 @@ Preferences nvs;
 WebServer web(80);
 I2SClass mic;
 QueueHandle_t notices=nullptr;
-TaskHandle_t audioHandle=nullptr,pushHandle=nullptr,supervisorHandle=nullptr;
+TaskHandle_t audioHandle=nullptr,pushHandle=nullptr,supervisorHandle=nullptr,ledHandle=nullptr;
 QueueHandle_t pushJobs=nullptr,pushResults=nullptr;
 struct PushResult {uint32_t id=0;int code=0,tlsError=0;uint32_t retrySec=0;bool accepted=false,sym=false;};
 struct NetJob {hm::Notice notice{};hm::SymFrame frame{};bool sym=false;};
@@ -58,7 +60,18 @@ hm::ImageTransfer otaImage;
 uint64_t otaLastWrite=0;
 bool queueWritable=true,deliveryDegraded=false,backoffServer=false;
 bool restoredIncident=false,restoredMicFault=false;
-std::atomic<uint32_t> mainBeatSec{0};
+std::atomic<uint32_t> mainBeatSec{0},ledBeatSec{0};
+std::atomic<uint8_t> ledDesired{uint8_t(hm::LedState::Boot)};
+std::atomic<bool> ledDriverOK{false};
+RTC_NOINIT_ATTR volatile uint32_t retainedRiskPhase;
+struct RiskGuard {
+ uint32_t before;
+ explicit RiskGuard(hm::RiskPhase phase):before(retainedRiskPhase){retainedRiskPhase=uint32_t(phase);}
+ ~RiskGuard(){retainedRiskPhase=before;}
+};
+uint64_t radioHoldUntil=0,webHoldUntil=0,nextRadioStart=0,audioStartedAt=0;
+bool radioStarted=false,webListening=false,configIntact=true;
+uint32_t radioModeFailures=0;
 portMUX_TYPE sharedMux=portMUX_INITIALIZER_UNLOCKED;
 std::atomic<int> calRequest{0};
 std::atomic<uint32_t> queueDrops{0};
@@ -97,7 +110,9 @@ IPAddress addressOf(const hm::IPv4& a){return IPAddress(a.b[0],a.b[1],a.b[2],a.b
 hm::IPv4 addressBytes(IPAddress a){hm::IPv4 out;for(unsigned i=0;i<4;i++)out.b[i]=a[i];return out;}
 bool fixedWanted(){return !disableFixedPending&&fixedNetwork.matches(cfg.ssid);}
 bool wifiReady(){
- return !wifiRecovery.paused()&&WiFi.status()==WL_CONNECTED&&addressBytes(WiFi.localIP()).usable()&&(!fixedApplied||WiFi.localIP()==addressOf(fixedNetwork.ip));
+ if(!radioStarted||wifiRecovery.paused())return false;
+ RiskGuard guard(hm::RiskPhase::Radio);
+ return WiFi.status()==WL_CONNECTED&&addressBytes(WiFi.localIP()).usable()&&(!(fixedApplied||fixedWanted())||WiFi.localIP()==addressOf(fixedNetwork.ip));
 }
 void readNetwork(){
  if(!nvsOK||!nvs.isKey("netcfg"))return;
@@ -111,6 +126,23 @@ bool writeNetwork(const hm::FixedNetwork& v){
  return nvs.getBytes("netcfg",&check,sizeof check)==sizeof check&&memcmp(&v,&check,sizeof v)==0;
 }
 uint64_t ms(){return uint64_t(esp_timer_get_time()/1000);}
+void readCrashGuard(){
+ const auto why=esp_reset_reason();
+ const bool warm=why==ESP_RST_SW||why==ESP_RST_PANIC||why==ESP_RST_INT_WDT||why==ESP_RST_TASK_WDT||why==ESP_RST_WDT;
+ const auto hold=hm::bootHolds(retainedRiskPhase,warm);
+ radioHoldUntil=hold.radio;webHoldUntil=hold.web;
+ retainedRiskPhase=uint32_t(hm::RiskPhase::Idle);
+}
+void bindWeb(){
+ if(!radioStarted||wifiRecovery.paused()||hm::holdsActive(ms(),webHoldUntil))return;
+ RiskGuard guard(hm::RiskPhase::Web);
+ web.begin();webListening=true;
+}
+bool ledFault(){
+ uint32_t t=uint32_t(ms()/1000);
+ uint32_t beat=ledBeatSec.load();return t>10&&(!ledHandle||!ledDriverOK.load()||(t>=beat&&t-beat>5));
+}
+
 void startHardwareWatchdog(){
  esp_task_wdt_config_t w{};w.timeout_ms=90000;w.idle_core_mask=(1u<<portNUM_PROCESSORS)-1;w.trigger_panic=true;
  esp_err_t e=esp_task_wdt_init(&w);
@@ -126,11 +158,11 @@ uint32_t epoch(){time_t t=time(nullptr);return t>=time_t(validEpoch)?uint32_t(t)
 AudioStatus snapshot(){portENTER_CRITICAL(&sharedMux);AudioStatus x=shared;portEXIT_CRITICAL(&sharedMux);return x;}
 void publish(const AudioStatus& x){portENTER_CRITICAL(&sharedMux);shared=x;portEXIT_CRITICAL(&sharedMux);}
 void enqueueAudio(hm::Kind k){
- if(!cfg.armed||!notices)return;
+ if(!cfg.armed)return;
  if(k==hm::PUSH_ALARM||k==hm::LOCAL_QUIET)latestIncident.store(k==hm::PUSH_ALARM);
  if(k==hm::PUSH_MIC_FAULT||k==hm::PUSH_MIC_RECOVERY)latestFault.store(k==hm::PUSH_MIC_FAULT);
  hm::Notice v;v.kind=k;v.epoch=epoch();
- if(xQueueSend(notices,&v,0)!=pdTRUE)queueDrops.fetch_add(1);
+ if(!notices||xQueueSend(notices,&v,0)!=pdTRUE)queueDrops.fetch_add(1);
 }
 String randomHex(unsigned bytes){String s;for(unsigned i=0;i<bytes;++i){uint8_t b=esp_random()&255;char h[3];snprintf(h,sizeof h,"%02x",b);s+=h;}return s;}
 void calPulse(CalSummary& c,uint32_t len,uint32_t period){
@@ -185,10 +217,8 @@ void audioTask(void*){
   t=ms();st.beat=t;
   bool bad=(got!=sizeof pcm);
   if(!bad){
-   int16_t lo=pcm[0],hi=pcm[0];
-   for(int i=1;i<320;i++){lo=std::min(lo,pcm[i]);hi=std::max(hi,pcm[i]);}
-   if(lo==hi)bad=true; // stuck or disconnected input, not a proof of silence
-   if(hi>=32760||lo<=-32760)++st.clipFrames;
+   bool clipped=false;bad=!hm::frameIntegrity(pcm,320,clipped);
+   if(clipped)++st.clipFrames;
   }
   if(lastRead && t-lastRead>MAX_AUDIO_GAP)bad=true;
   lastRead=t;
@@ -278,6 +308,7 @@ bool saveConfig(const hm::DeviceConfig& c){
 }
 bool saveOutbox(){
  if(!dirty)return true;
+ if(!configIntact)return false;
  if(!nvsOK||!queueWritable||nvs.putBytes("queue",&outbox,sizeof outbox)!=sizeof outbox){storageFault=true;nextStore=ms()+10000;return false;}
  hm::Outbox check{};
  if(nvs.getBytes("queue",&check,sizeof check)!=sizeof check||memcmp(&outbox,&check,sizeof check)!=0){storageFault=true;nextStore=ms()+10000;return false;}
@@ -304,6 +335,7 @@ bool addNotice(hm::Kind kind,uint32_t tm){
  return ok;
 }
 void drainNotices(){
+ if(!configIntact)return;
  hm::Notice n;
  while(notices&&xQueueReceive(notices,&n,0)==pdTRUE)addNotice(n.kind,n.epoch);
  uint32_t drops=queueDrops.exchange(0);
@@ -336,30 +368,32 @@ void loadState(){
   else symJournalOK=false;
  }
  bool cfgExists=nvsOK&&nvs.isKey("cfg");
- if(nvsOK && nvs.getBytesLength("cfg")==sizeof cfg){
-   hm::DeviceConfig c;
-   if(nvs.getBytes("cfg",&c,sizeof c)==sizeof c&&hm::valid(c))cfg=c;
-   else storageFault=true;
- }else if(nvsOK&&nvs.isKey("cfg"))storageFault=true;
+ bool priorData=nvsOK&&(nvs.isKey("queue")||nvs.isKey("scfg")||nvs.isKey("sjournal")||nvs.isKey("netcfg"));
+ configIntact=nvsOK;
+ if(cfgExists){
+  hm::DeviceConfig c{};
+  if(nvs.getBytesLength("cfg")==sizeof c&&nvs.getBytes("cfg",&c,sizeof c)==sizeof c&&hm::valid(c))cfg=c;
+  else configIntact=false;
+ }else if(priorData)configIntact=false; // not a fresh installation
  if(!cfg.admin[0]){
   String pw=randomHex(8);pw.toCharArray(cfg.admin,sizeof cfg.admin);
-  // Do not overwrite an existing unreadable/incompatible configuration.
-  // Temporary recovery login stays in RAM; explicit save is still possible.
-  if(!cfgExists&&!saveConfig(cfg))storageFault=true;
+  // A damaged or missing config with existing state is not a factory reset.
+  if(configIntact&&!cfgExists&&!saveConfig(cfg))configIntact=false;
  }
+ if(!configIntact)storageFault=true;
  if(nvsOK&&nvs.isKey("queue")){
    size_t bytes=nvs.getBytesLength("queue");hm::Outbox q;
    bool legacy=bytes==hm::LEGACY_QUEUE_SIZE;
    if((legacy||bytes==sizeof q)&&nvs.getBytes("queue",&q,bytes)==bytes&&q.valid()){
      if(legacy)q.migrateLegacy();
-     outbox=q;dirty=legacy||outbox.count>0;
-     for(unsigned i=0;i<outbox.count;++i)outbox.items[i].bootDelayed=1;
+     outbox=q;dirty=configIntact&&(legacy||outbox.count>0);
+     if(configIntact)for(unsigned i=0;i<outbox.count;++i)outbox.items[i].bootDelayed=1;
      bootLoaded=true;
    }else{storageFault=true;queueWritable=false;outbox=hm::Outbox{};}
  }
  if(!nvsOK)storageFault=true;
- if(!cfg.armed&&(outbox.incidentActive||outbox.micFaultActive)){outbox.endAlarm();outbox.micFaultActive=0;dirty=true;}
- restoredIncident=cfg.armed&&outbox.incidentActive;latestIncident.store(restoredIncident);restoredMicFault=cfg.armed&&outbox.micFaultActive;latestFault.store(restoredMicFault);
+ if(hm::mayDiscardStoredIncident(configIntact,cfg.armed)&&(outbox.incidentActive||outbox.micFaultActive)){outbox.endAlarm();outbox.micFaultActive=0;dirty=true;}
+ restoredIncident=configIntact&&cfg.armed&&outbox.incidentActive;latestIncident.store(restoredIncident);restoredMicFault=cfg.armed&&outbox.micFaultActive;latestFault.store(restoredMicFault);
  if(dirty)saveOutbox();
 }
 String enc(const String& s){
@@ -470,7 +504,7 @@ hm::SymState symSnapshot(){
  s.armed=cfg.armed;s.alarm=cfg.armed&&(a.active||outbox.incidentActive||latestIncident.load());
  s.candidate=cfg.armed&&!s.alarm&&(a.qualifyingMs>0||a.count>0);
  s.audio=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- s.storage=nvsOK&&!storageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle&&hardwareWatchdogOK;
+ s.storage=configIntact&&nvsOK&&!storageFault&&!networkStorageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle&&hardwareWatchdogOK&&!ledFault();
  s.pushOK=!deliveryDegraded&&pushHandle&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
 }
@@ -489,6 +523,7 @@ bool trySymcon(uint64_t t,bool overdueOnly=false){
  symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";++symAttempts;return true;
 }
 void manageReminder(){
+ if(!configIntact)return;
  uint64_t t=ms();
  if(outbox.pruneReminders(inFlight))dirty=true;
  if(dirty&&t>=nextStore)saveOutbox();
@@ -507,6 +542,7 @@ void manageReminder(){
  }
 }
 void sendOne(){
+ if(!configIntact)return;
  uint64_t t=ms();
  PushResult r;
  if(pushResults&&xQueueReceive(pushResults,&r,0)==pdTRUE){
@@ -516,7 +552,7 @@ void sendOne(){
    symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
    if(r.accepted)++symAccepted;
    if((r.code==403||r.code==409)&&(!lastClockRetry||t-lastClockRetry>=120000)){
-    lastClockRetry=t?t:1;configTime(0,0,"pool.ntp.org","time.cloudflare.com");
+    lastClockRetry=t?t:1;RiskGuard guard(hm::RiskPhase::Radio);configTime(0,0,"pool.ntp.org","time.cloudflare.com");
    }
    symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":"Symcon nicht bestaetigt; Wiederholung geplant";
   }else{
@@ -602,11 +638,12 @@ hm::PanelView currentPanel(){
  AudioStatus a=snapshot();
  uint64_t t=ms();
  hm::PanelInput p;
- p.armed=cfg.armed;
- p.alarm=a.active||outbox.incidentActive||latestIncident.load();
+ p.armed=cfg.armed||(!configIntact&&outbox.incidentActive);
+ p.alarm=(cfg.armed||!configIntact)&&(a.active||outbox.incidentActive||latestIncident.load());
+ p.configFault=!configIntact;
  p.qualifying=a.qualifyingMs>0||a.count>0;
  p.audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- p.servicesReady=hardwareWatchdogOK&&!storageFault&&!deliveryDegraded&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&(t<180000||!symSchedule.stale(t))))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
+ p.servicesReady=configIntact&&hardwareWatchdogOK&&!storageFault&&!networkStorageFault&&!deliveryDegraded&&ledHandle&&ledDriverOK.load()&&!ledFault()&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&!symSchedule.stale(t)))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
    wifiReady()&&epoch()!=0&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  p.restarting=restarting||otaStarted;
  return hm::panelView(p);
@@ -676,20 +713,45 @@ hm::LedState statusLedState(){
  bool audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
  bool online=wifiReady()&&epoch()!=0&&(!symCfg.enabled||(symConfigOK&&!symSchedule.stale(t)));
  bool starting=t<3000||restarting||otaStarted;
- bool technical=cfg.armed&&(!hardwareWatchdogOK||!audioLive||storageFault||networkStorageFault||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK));
- return hm::ledState(starting,cfg.armed,alarm,online,technical,a.qualifyingMs>0||a.count>0);
+ bool technical=!configIntact||!hardwareWatchdogOK||networkStorageFault||storageFault||ledFault()||
+   (cfg.armed&&(!audioLive||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK)));
+ return hm::ledState(starting,cfg.armed||(!configIntact&&outbox.incidentActive),alarm,online,technical,a.qualifyingMs>0||a.count>0);
 }
-void updateStatusLed(){
- static uint64_t next=0;static hm::LedColor previous{255,255,255};
- uint64_t t=ms();if(t<next)return;next=t+80;
- const auto color=hm::ledColor(statusLedState(),t);
- if(!(color==previous)){rgbLedWriteOrdered(LED_PIN,LED_COLOR_ORDER_GRB,color.r,color.g,color.b);previous=color;}
+void publishLed(){ledDesired.store(uint8_t(statusLedState()));}
+void statusLedTask(void*){
+ bool initialized=false;uint64_t nextInit=0;
+ hm::LedColor previous{255,255,255};
+ rmt_data_t symbols[25]{};
+ for(;;){
+  uint64_t t=ms();ledBeatSec.store(uint32_t(t/1000));
+  uint32_t mainBeat=mainBeatSec.load(),nowSec=uint32_t(t/1000);bool stale=nowSec>=mainBeat&&nowSec-mainBeat>5;
+  hm::LedState state=hm::supervisedLed(hm::LedState(ledDesired.load()),stale,latestIncident.load());
+  hm::LedColor c=hm::ledColor(state,t);
+  if(!initialized&&t>=nextInit){
+   nextInit=t+5000;
+   initialized=rmtInit(LED_PIN,RMT_TX_MODE,RMT_MEM_NUM_BLOCKS_1,10000000);
+   if(initialized)rmtSetEOT(LED_PIN,0);
+  }
+  if(initialized&&!(c==previous)){
+   if(rmtTransmitCompleted(LED_PIN)){
+    uint8_t bytes[3]={c.g,c.r,c.b};unsigned i=0;
+    for(uint8_t x:bytes)for(int bit=7;bit>=0;--bit){
+     bool h=x&(1u<<bit);symbols[i].level0=1;symbols[i].duration0=h?8:4;symbols[i].level1=0;symbols[i].duration1=h?4:8;++i;
+    }
+    symbols[24].level0=0;symbols[24].duration0=800;symbols[24].level1=0;symbols[24].duration1=1;
+    bool ok=rmtWrite(LED_PIN,symbols,25,20);
+    ledDriverOK.store(ok);if(ok)previous=c;
+   }else ledDriverOK.store(false);
+  }else if(!initialized)ledDriverOK.store(false);
+  vTaskDelay(pdMS_TO_TICKS(80));
+ }
 }
 String report(){
  AudioStatus a=snapshot();uint64_t t=ms();
  bool live=a.healthy&&a.lastGood&&t-a.lastGood<1000;
  String s="=== HEIZOMAT MONITOR "+String(VERSION)+" ===\nExtra-Stoerungsinformation, keine Heizungssteuerung\n";
  s+="Laufzeit s: "+String(uint32_t(t/1000))+"\nKonfiguriert/scharf: "+boolText(cfg.armed)+"\n";
+ s+="Geraetekonfiguration intakt: "+boolText(configIntact)+"\n";
  s+="Audio intakt: "+boolText(live)+"\nErkennung: "+String(a.active?(cfg.armed?"ALARM":"TESTALARM"):"kein bestaetigtes Alarmmuster")+"\n";
  s+="PDM CLK/DAT: 39/38; Frames: "+String(a.frames)+" Fehler: "+String(a.errors)+" Clipping: "+String(a.clipFrames)+"\n";
  s+="RMS: "+String(a.rms,1)+" Zielpeak: "+String(a.peakHz,0)+" Hz Tonanteil: "+String(a.fraction,2)+" Breitbandpeak (nur unscharf): "+String(a.wideHz,0)+" Hz\n";
@@ -699,10 +761,12 @@ String report(){
  s+="Tonlaenge "+String(cfg.tone.minFrames*20)+"-"+String(cfg.tone.maxFrames*20)+" ms; min Periodendauer "+String(cfg.alarm.minInterval)+" ms; max Abstand "+String(cfg.alarm.maxGap)+" ms; Reset "+String(cfg.alarm.clear)+" ms\n";
  s+="Zeitregel "+boolText(cfg.alarm.useTime)+" "+String(cfg.alarm.duration/1000)+" s / Zaehlerregel "+boolText(cfg.alarm.useCount)+" "+String(cfg.alarm.count)+" in "+String(cfg.alarm.window/1000)+" s\n";
  s+="WLAN: "+String(wifiReady()?"verbunden":"getrennt")+" RSSI "+String(wifiReady()?WiFi.RSSI():0)+" dBm\n";
- s+="LAN-IP: "+WiFi.localIP().toString()+" / MAC: "+WiFi.macAddress()+" / Gateway: "+WiFi.gatewayIP().toString()+" / Maske: "+WiFi.subnetMask().toString()+" / DNS: "+WiFi.dnsIP(0).toString()+", "+WiFi.dnsIP(1).toString()+"\n";
+ if(radioStarted){RiskGuard guard(hm::RiskPhase::Radio);s+="LAN-IP: "+WiFi.localIP().toString()+" / MAC: "+WiFi.macAddress()+" / Gateway: "+WiFi.gatewayIP().toString()+" / Maske: "+WiFi.subnetMask().toString()+" / DNS: "+WiFi.dnsIP(0).toString()+", "+WiFi.dnsIP(1).toString()+"\n";}
+ else s+="LAN-IP: Funk noch nicht initialisiert\n";
  s+="IP-Modus: "+String(disableFixedPending?"DHCP beim naechsten Funk-/Geraeteneustart":(fixedApplied?"Statisch aktiv":(fixedWanted()?"Statisch gespeichert; ab naechstem Funk-/Geraeteneustart":"DHCP")))+" / feste IP: "+(fixedWanted()?addressOf(fixedNetwork.ip).toString():String("-"))+" / Netzwerkspeicherfehler: "+boolText(networkStorageFault)+"\n";
  s+="WLAN-Verbindungsversuche: "+String(wifiAttempts)+" / Abbrueche: "+String(wifiDisconnects)+" / Funk-Neustarts: "+String(wifiRadioResets)+" / Reset-Grund: "+String(int(esp_reset_reason()))+"\n";
- s+="LED: "+String(hm::ledName(statusLedState()))+"\n";
+ s+="LED: "+String(hm::ledName(statusLedState()))+" / Treiber intakt: "+boolText(!ledFault()&&ledDriverOK.load())+"\n";
+ s+="WLAN-Startschutz Rest s: "+String(uint32_t(radioHoldUntil>t?(radioHoldUntil-t)/1000:0))+" / Web-Startschutz Rest s: "+String(uint32_t(webHoldUntil>t?(webHoldUntil-t)/1000:0))+" / Funkmodusfehler: "+String(radioModeFailures)+"\n";
  s+="Hardware-Task-Watchdog: "+boolText(hardwareWatchdogOK)+" / Transportfehler: "+String(transportRecovery.errors())+" / zusaetzliche Funkreparaturen: "+String(transportRepairs)+"\n";
  s+="Push-Folge: 5 / 5 / 5 min, danach bis Push 10 alle 30 min, anschliessend alle 60 min ohne Limit\n";
  s+="Pushs im aktuellen Alarm (API angenommen): "+String(outbox.series.accepted)+"; ";
@@ -928,7 +992,8 @@ void networkRoute(){
  fixedNetwork=v;disableFixedPending=false;networkStorageFault=false;web.send(200,"text/plain","Feste IP gespeichert. Ab naechstem Kaltstart oder Funk-Neustart aktiv. Keine anderen Einstellungen geaendert.");
 }
 void startAP(){
- WiFi.mode(WIFI_AP_STA);
+ RiskGuard guard(hm::RiskPhase::Radio);
+ if(!WiFi.mode(WIFI_AP_STA)){++radioModeFailures;return;}
  if(!apOn){apOn=WiFi.softAP(apName.c_str(),cfg.admin);if(!apOn){Serial.println("Setup-AP konnte nicht gestartet werden.");return;}}
  apUntil=ms()+900000;
  // Setup code is disclosed ONLY on the physically attached USB serial port at initial provisioning
@@ -938,8 +1003,9 @@ void startAP(){
 void startStation(){
  if(!cfg.ssid[0])return;
  ++wifiAttempts;
+ if(wifiConfigApplied&&fixedWanted()!=fixedApplied){WiFi.disconnect(false,false);wifiConfigApplied=false;}
  if(!wifiConfigApplied){
-  if(!WiFi.mode(apOn?WIFI_AP_STA:WIFI_STA)){Serial.println("WLAN-Modus fehlgeschlagen");return;}
+  if(!WiFi.mode(apOn?WIFI_AP_STA:WIFI_STA)){++radioModeFailures;Serial.println("WLAN-Modus fehlgeschlagen");return;}
   WiFi.setAutoReconnect(false); // One recovery state machine owns retries.
   bool wantFixed=fixedWanted();
   // Core 3.3.7 direct STA config avoids the legacy argument-order heuristic.
@@ -951,7 +1017,16 @@ void startStation(){
  WiFi.begin(cfg.ssid,cfg.wifi);
 }
 void manageWifi(){
- uint64_t t=ms();
+ RiskGuard guard(hm::RiskPhase::Radio);uint64_t t=ms();
+ if(hm::holdsActive(t,radioHoldUntil))return;
+ if(!radioStarted){
+  if(t<nextRadioStart)return;
+  nextRadioStart=t+30000;WiFi.persistent(false);
+  if(!WiFi.mode(WIFI_STA)){++radioModeFailures;return;}
+  radioStarted=true;WiFi.setAutoReconnect(false);
+  if(!cfg.ssid[0]){startAP();autoAPUsed=apOn;}
+ }
+ if(!webListening&&!wifiRecovery.paused())bindWeb();
  if(!digitalRead(BTN)){
    if(!buttonDown)buttonDown=t?t:1;
    if(!buttonHandled&&t>=buttonDown&&t-buttonDown>=3000&&!wifiRecovery.paused()){buttonHandled=true;startAP();}
@@ -959,7 +1034,7 @@ void manageWifi(){
  if(apOn&&t>=apUntil&&!wifiRecovery.paused()){WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);apOn=false;}
  bool connected=wifiReady();transportRecovery.link(t,connected);
  if(connected&&!wasConnected){
-  if(!otaStarted&&!restarting)web.begin(); // Rebind after netif/socket loss.
+  if(!otaStarted&&!restarting)bindWeb(); // Rebind after netif/socket loss.
   symSchedule.reconnect(t);
   if(!backoffServer&&deliveryDegraded)nextSend=std::min(nextSend,t+2000);
   configTime(0,0,"pool.ntp.org","time.cloudflare.com");Serial.printf("LAN-Adresse: %s\n",WiFi.localIP().toString().c_str());}
@@ -979,15 +1054,15 @@ void manageWifi(){
  else if(action==hm::WifiRecovery::RESET_RADIO){
   ++wifiRadioResets;wifiConfigApplied=false;fixedApplied=false;
   if(transportDue){++transportRepairs;transportRecovery.repaired(t);}
-  web.stop();
+  web.stop();webListening=false;
   restoreAP=apOn&&t<apUntil;apOn=false;
-  WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);
+  WiFi.disconnect(false,false);if(!WiFi.mode(WIFI_OFF))++radioModeFailures;
   Serial.println("WLAN ohne Verbindung: Funkmodul neu gestartet; Audio bleibt aktiv.");
  }else if(action==hm::WifiRecovery::RESUME_RADIO){
   // The protected setup AP is restored only for the remaining original session.
   if(restoreAP&&t<apUntil){WiFi.mode(WIFI_AP_STA);apOn=WiFi.softAP(apName.c_str(),cfg.admin);}
   if(restoreAP&&!apOn&&t<apUntil){autoAPUsed=false;nextAutoAP=t+30000;}
-  restoreAP=false;startStation();web.begin();
+  restoreAP=false;startStation();bindWeb();
  }
 }
 // Independent supervisor catches main-task stalls (including slow/blocked HTTP).
@@ -1004,7 +1079,7 @@ hm::UpdateReadiness otaReadiness(){
  p.audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
  p.alarm=a.active||outbox.incidentActive||latestIncident.load();
  p.qualifying=a.qualifyingMs>0||a.count>0||a.hit;
- p.storageOK=nvsOK&&!storageFault&&queueWritable&&!dirty;
+ p.storageOK=configIntact&&nvsOK&&!storageFault&&queueWritable&&!dirty;
  p.tasksReady=audioHandle&&pushHandle&&supervisorHandle&&notices;
  p.calibrating=a.calibrating||calRequest.load()!=0;
  p.busy=inFlight!=0||outbox.count!=0||symInFlight;p.restarting=restarting;return p;
@@ -1022,10 +1097,10 @@ void otaUpload(){
   uint32_t length=0;
   if(u.name!="firmware"||!part||!u.filename.endsWith(".bin")||!fieldU("size",1024,hm::MAX_APP_SIZE,length)||!otaImage.begin(length,part->size))return;
   // Exact declared size; ESP-IDF validates the complete app at activation.
-  otaStarted=Update.begin(length,U_FLASH);otaLastWrite=ms();
+  otaStarted=Update.begin(length,U_FLASH);otaLastWrite=ms();if(otaStarted)ledDesired.store(uint8_t(hm::LedState::Boot));
  }else if(u.status==UPLOAD_FILE_WRITE&&otaStarted){
-  petMain();otaLastWrite=ms();
-  if(!hm::updateAllowed(otaReadiness())||!otaImage.append(u.buf,u.currentSize)||Update.write(u.buf,u.currentSize)!=u.currentSize)abortOTA();
+  petMain();otaLastWrite=ms();drainNotices();
+  if(!hm::updateAllowed(otaReadiness())||!otaImage.append(u.buf,u.currentSize)||Update.write(u.buf,u.currentSize)!=u.currentSize){abortOTA();web.client().stop();}
  }else if(u.status==UPLOAD_FILE_END&&otaStarted){
   otaReady=otaImage.complete()&&hm::updateAllowed(otaReadiness());if(!otaReady)abortOTA();
  }else if(u.status==UPLOAD_FILE_ABORTED)abortOTA();
@@ -1042,7 +1117,7 @@ void otaFinish(){
 void updateHealthRoute(){
  if(!auth())return;
  auto s=otaReadiness();const esp_partition_t* part=esp_ota_get_running_partition();
- bool ready=s.audioLive&&s.storageOK&&s.tasksReady&&!s.calibrating&&!s.restarting&&wifiReady()&&epoch()!=0&&(!cfg.armed||(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)));
+ bool ready=s.audioLive&&s.storageOK&&s.tasksReady&&!s.calibrating&&!s.restarting&&wifiReady()&&epoch()!=0&&hardwareWatchdogOK&&ledHandle&&ledDriverOK.load()&&!ledFault()&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&!symSchedule.stale(ms())))&&(!cfg.armed||(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)));
  String body="{\"version\":\""+String(VERSION)+"\",\"boot\":\""+bootId+"\",\"slot\":"+String(part?part->address:0)+",\"armed\":"+String(cfg.armed)+",\"ready\":"+String(unsigned(ready))+",\"allowed\":"+String(unsigned(hm::updateAllowed(s)))+"}";
  web.sendHeader("Cache-Control","no-store");web.send(200,"application/json",body);
 }
@@ -1050,52 +1125,67 @@ void serialHealth(){
  auto s=otaReadiness();const esp_partition_t* running=esp_ota_get_running_partition();
  Serial.printf("HMHEALTH version=%s identity=%s armed=%u audio=%u wifi=%u ntp=%u push=%u storage=%u tasks=%u alarm=%u candidate=%u ota=%u offset=%08lx pending=%u ip=%s\n",
  VERSION,hm::APP_ID,unsigned(cfg.armed),unsigned(s.audioLive),unsigned(wifiReady()),unsigned(epoch()!=0),unsigned(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)),
- unsigned(s.storageOK),unsigned(s.tasksReady),unsigned(s.alarm),unsigned(s.qualifying),unsigned(esp_ota_get_next_update_partition(nullptr)!=nullptr),running?(unsigned long)running->address:0UL,unsigned(outbox.count),WiFi.localIP().toString().c_str());
+ unsigned(s.storageOK),unsigned(s.tasksReady),unsigned(s.alarm),unsigned(s.qualifying),unsigned(esp_ota_get_next_update_partition(nullptr)!=nullptr),running?(unsigned long)running->address:0UL,unsigned(outbox.count),radioStarted?WiFi.localIP().toString().c_str():"0.0.0.0");
+}
+void retryMissingTasks(){
+ // Handles are only created here (and the LED at early boot); never delete
+ // a live task or queue. Failure of an auxiliary task must not reset audio.
+ if(!pushHandle){
+  if(!pushJobs)pushJobs=xQueueCreate(1,sizeof(NetJob));
+  if(!pushResults)pushResults=xQueueCreate(1,sizeof(PushResult));
+  if(pushJobs&&pushResults&&xTaskCreatePinnedToCore(pushTask,"hm_push",18432,nullptr,1,&pushHandle,0)!=pdPASS)pushHandle=nullptr;
+ }
+ if(!supervisorHandle&&xTaskCreatePinnedToCore(supervisorTask,"hm_supervise",4096,nullptr,2,&supervisorHandle,0)!=pdPASS)supervisorHandle=nullptr;
+ if(!ledHandle&&xTaskCreatePinnedToCore(statusLedTask,"hm_led",3072,nullptr,1,&ledHandle,0)!=pdPASS)ledHandle=nullptr;
+ if(!audioHandle){
+  restoredIncident=cfg.armed&&outbox.incidentActive;restoredMicFault=cfg.armed&&outbox.micFaultActive;
+  audioStartedAt=ms();
+  if(xTaskCreatePinnedToCore(audioTask,"hm_audio",12288,nullptr,3,&audioHandle,1)!=pdPASS){
+   audioHandle=nullptr;
+   if(cfg.armed&&!outbox.micFaultActive){latestFault.store(true);addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}
+  }
+ }
 }
 void setup(){
- startHardwareWatchdog();petMain();
- Serial.begin(115200);rgbLedWriteOrdered(LED_PIN,LED_COLOR_ORDER_GRB,38,24,0);delay(700);pinMode(BTN,INPUT_PULLUP);
- WiFi.persistent(false);WiFi.mode(WIFI_STA);
+ readCrashGuard();startHardwareWatchdog();petMain();
+ Serial.begin(115200);pinMode(BTN,INPUT_PULLUP);
+ if(xTaskCreatePinnedToCore(statusLedTask,"hm_led",3072,nullptr,1,&ledHandle,0)!=pdPASS)ledHandle=nullptr;
  loadState();readNetwork();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
  petMain();
  notices=xQueueCreate(32,sizeof(hm::Notice));
- pushJobs=xQueueCreate(1,sizeof(NetJob));pushResults=xQueueCreate(1,sizeof(PushResult));
- if(pushJobs&&pushResults&&xTaskCreatePinnedToCore(pushTask,"hm_push",18432,nullptr,1,&pushHandle,0)!=pdPASS)pushHandle=nullptr;
- if(xTaskCreatePinnedToCore(supervisorTask,"hm_supervise",4096,nullptr,2,&supervisorHandle,0)!=pdPASS)supervisorHandle=nullptr;
- if(!notices||!pushHandle||!supervisorHandle)storageFault=true;
- if(xTaskCreatePinnedToCore(audioTask,"hm_audio",12288,nullptr,3,&audioHandle,1)!=pdPASS){audioHandle=nullptr;storageFault=true;if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}}
- WiFi.setAutoReconnect(false);
- // manageWifi starts the first nonblocking attempt after the web server is ready.
- if(!cfg.ssid[0]){autoAPUsed=true;startAP();}
+ retryMissingTasks();
+ // Audio and storage are running before manageWifi may initialize the radio.
  web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,statusRoute);web.on("/report",HTTP_GET,[]{if(auth()){web.sendHeader("Cache-Control","no-store");web.send(200,"text/plain; charset=utf-8",report());}});
  web.on("/setup-ap",HTTP_POST,[]{if(!mutation())return;startAP();web.send(apOn?200:503,"text/plain",apOn?"Einrichtungs-WLAN aktiv (15 Minuten).":"Einrichtungs-WLAN konnte nicht gestartet werden.");});
  web.on("/network",HTTP_POST,networkRoute);
  web.on("/ota",HTTP_POST,otaFinish,otaUpload);web.on("/update-health",HTTP_GET,updateHealthRoute);
  web.on("/symcon-status",HTTP_GET,symconStatusRoute);web.on("/symcon",HTTP_POST,symconSave);web.on("/save",HTTP_POST,saveRoute);web.on("/cal",HTTP_POST,calRoute);web.on("/test",HTTP_POST,testRoute);
- web.onNotFound([]{web.send(404,"text/plain","Nicht gefunden");});web.begin();
+ web.onNotFound([]{web.send(404,"text/plain","Nicht gefunden");});
  Serial.printf("HEIZOMAT MONITOR %s: %s\n",VERSION,cfg.armed?"SCHARF - nur zusaetzliche Information":"UNSCHARF - Testmodus");
  Serial.println("Taste 3 Sekunden halten fuer Einrichtung. Serieller Befehl: report");
 }
 void loop(){
  petMain();
- manageWifi();
- updateStatusLed();
- if(!wifiRecovery.paused())web.handleClient();
+ drainNotices();manageReminder();
+ manageWifi();publishLed();sendOne();
+ if(webListening&&!wifiRecovery.paused()){
+  RiskGuard guard(hm::RiskPhase::Web);web.handleClient();
+ }
  if(otaStarted&&ms()-otaLastWrite>15000)abortOTA();
- drainNotices();
- manageReminder();
- sendOne();
+ drainNotices();publishLed();
  uint64_t t=ms();
  if(restarting&&t>=rebootAt){drainNotices();saveOutbox();ESP.restart();}
  AudioStatus a=snapshot();
- if(cfg.armed&&t>60000&&(!audioHandle||!pushHandle||!notices||!supervisorHandle)){
-  addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();ESP.restart();
+ static uint64_t nextTaskRetry=30000;
+ if(t>=nextTaskRetry){
+  nextTaskRetry=t+30000;
+  if(!audioHandle||!pushHandle||!supervisorHandle||!ledHandle)retryMissingTasks();
  }
- if(audioHandle&&((a.beat&&t>=a.beat&&t-a.beat>30000)||(!a.beat&&t>30000))){
+ if(audioHandle&&((a.beat&&t>=a.beat&&t-a.beat>30000)||(!a.beat&&t>=audioStartedAt&&t-audioStartedAt>30000))){
   if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}
   Serial.println("Audio-Task haengt; Wiederanlauf.");delay(100);ESP.restart();
  }
- if(t-lastPrint>=5000){
+ if(t-lastPrint>=5000&&Serial){
   lastPrint=t;Serial.printf("audio=%d rms=%.1f peak=%.0f wide=%.0f pulses=%lu alarm=%d WLAN=%d Q=%u\n",a.healthy,a.rms,a.peakHz,a.wideHz,(unsigned long)a.pulses,a.active,wifiReady(),outbox.count);
  }
  static char cmd[24];static unsigned pos=0;static bool overflow=false;
