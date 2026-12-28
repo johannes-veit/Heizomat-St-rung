@@ -30,11 +30,14 @@ class WifiRecovery {
  uint64_t retryAt=0,resetAt=0,resumeAt=0;
  public:
  bool paused()const{return powering;}
- Action tick(uint64_t t,bool connected,bool configured,bool permitted){
+ Action tick(uint64_t t,bool connected,bool configured,bool permitted,bool forceReset=false){
   if(powering){
    if(t<resumeAt||!permitted)return NONE;
    powering=false;retryAt=t+RetryMs;resetAt=t+ResetMs;
    return RESUME_RADIO;
+  }
+  if(connected&&configured&&permitted&&forceReset){
+   offline=true;powering=true;resumeAt=t+OffMs;return RESET_RADIO;
   }
   if(connected||!configured){offline=false;return NONE;}
   if(!offline){offline=true;retryAt=t;resetAt=t+ResetMs;}
@@ -43,5 +46,28 @@ class WifiRecovery {
   if(t>=retryAt){retryAt=t+RetryMs;return CONNECT;}
   return NONE;
  }
+};
+// A transport error is not proof of a defective Wi-Fi driver. Use only a
+// bounded opportunistic radio repair after multiple negative transport results
+// or a long wait for time synchronization. Any HTTP response proves a path.
+class TransportRecovery {
+ uint64_t firstError=0,linkSince=0,nextAllowed=0;
+ uint32_t failures=0;
+ bool linked=false;
+ public:
+ void link(uint64_t t,bool up){
+  if(up&&!linked){linked=true;linkSince=t;firstError=0;failures=0;}
+  if(!up){linked=false;firstError=0;failures=0;}
+ }
+ void result(uint64_t t,int httpCode){
+  if(!linked)return;
+  if(httpCode>0){failures=0;firstError=0;return;}
+  if(httpCode>=-99&&httpCode<0){if(!failures)firstError=t;if(failures<UINT32_MAX)++failures;}
+ }
+ bool due(uint64_t t,bool ntpValid)const{
+  return linked&&t>=nextAllowed&&((failures>=3&&t-firstError>=180000)||(!ntpValid&&t-linkSince>=300000));
+ }
+ void repaired(uint64_t t){nextAllowed=t+900000;failures=0;firstError=0;}
+ uint32_t errors()const{return failures;}
 };
 }
