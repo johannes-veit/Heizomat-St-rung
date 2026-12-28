@@ -6,7 +6,7 @@ namespace hm {
 enum class PanelState : uint8_t { Clear, Alarm, Suspect, Unarmed, Unavailable, Starting };
 struct PanelInput {
  bool armed=false, alarm=false, qualifying=false, audioLive=false;
- bool servicesReady=false, restarting=false;
+ bool servicesReady=false, restarting=false, configFault=false;
 };
 struct PanelView {
  const char* color;
@@ -14,9 +14,10 @@ struct PanelView {
  const char* detail;
 };
 inline PanelState panelState(const PanelInput& p) {
+ // Retained/confirmed alarms remain visible in case of configuration loss.
+ if(p.alarm&&(p.armed||p.configFault)) return PanelState::Alarm;
+ if(p.configFault)return PanelState::Unavailable;
  if(!p.armed) return PanelState::Unarmed;
- // Retained/confirmed alarms remain visible even if monitoring is impaired.
- if(p.alarm) return PanelState::Alarm;
  if(p.restarting) return PanelState::Starting;
  if(!p.audioLive || !p.servicesReady) return PanelState::Unavailable;
  if(p.qualifying) return PanelState::Suspect;
