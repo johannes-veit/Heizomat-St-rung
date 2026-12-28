@@ -1,4 +1,4 @@
-// HEIZOMAT MONITOR 0.2.5 RC5 - AtomS3U K125. Additional alarm only.
+// HEIZOMAT MONITOR 0.2.5 RC7 - AtomS3U K125. Additional alarm only.
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <WiFi.h>
@@ -19,11 +19,14 @@
 #include "StatusView.h"
 #include "UpdateSafety.h"
 #include "SymconCore.h"
+#include "WifiRecovery.h"
+#include "LedStatus.h"
+#include <esp32-hal-rgb-led.h>
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC6";
-constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41;
+constexpr const char* VERSION="0.2.5-RC7";
+constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41,LED_PIN=35;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
 constexpr uint64_t validEpoch=1700000000;
@@ -76,11 +79,33 @@ AudioStatus shared{};
 String csrf,apName,bootId;
 bool nvsOK=false,storageFault=false,dirty=false,apOn=false,wasConnected=false,restarting=false,bootLoaded=false,autoAPUsed=false;
 uint64_t disconnectedSince=0;
-uint64_t apUntil=0,rebootAt=0,nextWifi=0,nextSend=0,lastPrint=0,buttonDown=0,nextStore=0;
+uint64_t apUntil=0,rebootAt=0,nextSend=0,lastPrint=0,buttonDown=0,nextStore=0;
 bool buttonHandled=false;
 uint32_t retryDelay=15000,lastAccepted=0;
 int lastHttp=0;
 String pushStatus="Noch kein Versand";
+hm::FixedNetwork fixedNetwork;
+hm::WifiRecovery wifiRecovery;
+bool wifiConfigApplied=false,fixedApplied=false,networkStorageFault=false,restoreAP=false,disableFixedPending=false;
+uint32_t wifiAttempts=0,wifiRadioResets=0,wifiDisconnects=0;
+uint64_t nextAutoAP=0;
+IPAddress addressOf(const hm::IPv4& a){return IPAddress(a.b[0],a.b[1],a.b[2],a.b[3]);}
+hm::IPv4 addressBytes(IPAddress a){hm::IPv4 out;for(unsigned i=0;i<4;i++)out.b[i]=a[i];return out;}
+bool fixedWanted(){return !disableFixedPending&&fixedNetwork.matches(cfg.ssid);}
+bool wifiReady(){
+ return !wifiRecovery.paused()&&WiFi.status()==WL_CONNECTED&&addressBytes(WiFi.localIP()).usable()&&(!fixedApplied||WiFi.localIP()==addressOf(fixedNetwork.ip));
+}
+void readNetwork(){
+ if(!nvsOK||!nvs.isKey("netcfg"))return;
+ hm::FixedNetwork v{};
+ if(nvs.getBytesLength("netcfg")!=sizeof v||nvs.getBytes("netcfg",&v,sizeof v)!=sizeof v||!v.valid()){networkStorageFault=true;return;}
+ fixedNetwork=v;
+}
+bool writeNetwork(const hm::FixedNetwork& v){
+ if(!nvsOK||!v.valid()||nvs.putBytes("netcfg",&v,sizeof v)!=sizeof v)return false;
+ hm::FixedNetwork check{};
+ return nvs.getBytes("netcfg",&check,sizeof check)==sizeof check&&memcmp(&v,&check,sizeof v)==0;
+}
 uint64_t ms(){return uint64_t(esp_timer_get_time()/1000);}
 uint32_t epoch(){time_t t=time(nullptr);return t>=time_t(validEpoch)?uint32_t(t):0;}
 AudioStatus snapshot(){portENTER_CRITICAL(&sharedMux);AudioStatus x=shared;portEXIT_CRITICAL(&sharedMux);return x;}
@@ -435,7 +460,7 @@ hm::SymState symSnapshot(){
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
 }
 bool trySymcon(uint64_t t,bool overdueOnly=false){
- if(!symCfg.enabled||!symConfigOK||symInFlight||inFlight||restarting||otaStarted||!pushHandle||!epoch()||WiFi.status()!=WL_CONNECTED)return false;
+ if(!symCfg.enabled||!symConfigOK||symInFlight||inFlight||restarting||otaStarted||!pushHandle||!epoch()||!wifiReady())return false;
  if(hm::scPauseActive(symPauseEpoch,epoch(),t)){symStatus="Symcon nach Netzwerkhaenger voruebergehend pausiert; Pushover aktiv";return false;}
  // Clear an expired persisted quarantine; it must not reactivate next reboot.
  if(symPauseEpoch){symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");}
@@ -524,7 +549,7 @@ void sendOne(){
  if(!pushPaused&&outbox.count&&!(dirty&&!storageFault)&&t>=nextSend){
   if(outbox.promoteAlarm(inFlight)){dirty=true;saveOutbox();}
   if(!pushHandle){pushStatus="Versand-Task nicht verfuegbar";return;}
-  if(WiFi.status()!=WL_CONNECTED){pushStatus="WLAN fehlt; Nachrichten bleiben gespeichert";return;}
+  if(!wifiReady()){pushStatus="WLAN fehlt; Nachrichten bleiben gespeichert";return;}
   if(!epoch()){pushStatus="Warte auf gueltige Uhrzeit (NTP)";return;}
   if(!hm::keyValid(cfg.user)||!hm::keyValid(cfg.token))pushStatus="Pushover-Schluessel fehlen";
   else{
@@ -566,7 +591,7 @@ hm::PanelView currentPanel(){
  p.qualifying=a.qualifyingMs>0||a.count>0;
  p.audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
  p.servicesReady=!storageFault&&!deliveryDegraded&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&(t<180000||!symSchedule.stale(t))))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
-   WiFi.status()==WL_CONNECTED&&epoch()!=0&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
+   wifiReady()&&epoch()!=0&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  p.restarting=restarting||otaStarted;
  return hm::panelView(p);
 }
@@ -629,6 +654,21 @@ String summaryText(const CalSummary& c){
  "\nTonsegmente "+String(c.pulses)+"; Zielimpulse "+String(c.targetPulses)+"; Laenge "+String(c.minTone)+"-"+String(c.maxTone)+" ms"+
  "\nPeriodendauer (Ende-Ende) "+String(c.minPeriod)+"-"+String(c.maxPeriod)+" ms";
 }
+hm::LedState statusLedState(){
+ AudioStatus a=snapshot();uint64_t t=ms();
+ bool alarm=a.active||outbox.incidentActive||latestIncident.load();
+ bool audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
+ bool online=wifiReady()&&epoch()!=0&&(!symCfg.enabled||(symConfigOK&&!symSchedule.stale(t)));
+ bool starting=t<3000||restarting||otaStarted;
+ bool technical=cfg.armed&&(!audioLive||storageFault||networkStorageFault||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK));
+ return hm::ledState(starting,cfg.armed,alarm,online,technical,a.qualifyingMs>0||a.count>0);
+}
+void updateStatusLed(){
+ static uint64_t next=0;static hm::LedColor previous{255,255,255};
+ uint64_t t=ms();if(t<next)return;next=t+80;
+ const auto color=hm::ledColor(statusLedState(),t);
+ if(!(color==previous)){rgbLedWriteOrdered(LED_PIN,LED_COLOR_ORDER_GRB,color.r,color.g,color.b);previous=color;}
+}
 String report(){
  AudioStatus a=snapshot();uint64_t t=ms();
  bool live=a.healthy&&a.lastGood&&t-a.lastGood<1000;
@@ -642,7 +682,11 @@ String report(){
  s+="Frequenz: "+String(cfg.tone.frequency,0)+" +/- "+String(cfg.tone.tolerance,0)+" Hz / halbe Frequenz "+boolText(cfg.tone.useHalfFrequency)+" / min RMS "+String(cfg.tone.minRms,0)+" / Tonanteil "+String(cfg.tone.minFraction,2)+"\n";
  s+="Tonlaenge "+String(cfg.tone.minFrames*20)+"-"+String(cfg.tone.maxFrames*20)+" ms; min Periodendauer "+String(cfg.alarm.minInterval)+" ms; max Abstand "+String(cfg.alarm.maxGap)+" ms; Reset "+String(cfg.alarm.clear)+" ms\n";
  s+="Zeitregel "+boolText(cfg.alarm.useTime)+" "+String(cfg.alarm.duration/1000)+" s / Zaehlerregel "+boolText(cfg.alarm.useCount)+" "+String(cfg.alarm.count)+" in "+String(cfg.alarm.window/1000)+" s\n";
- s+="WLAN: "+String(WiFi.status()==WL_CONNECTED?"verbunden":"getrennt")+" RSSI "+String(WiFi.status()==WL_CONNECTED?WiFi.RSSI():0)+" dBm\n";
+ s+="WLAN: "+String(wifiReady()?"verbunden":"getrennt")+" RSSI "+String(wifiReady()?WiFi.RSSI():0)+" dBm\n";
+ s+="LAN-IP: "+WiFi.localIP().toString()+" / MAC: "+WiFi.macAddress()+" / Gateway: "+WiFi.gatewayIP().toString()+" / Maske: "+WiFi.subnetMask().toString()+" / DNS: "+WiFi.dnsIP(0).toString()+", "+WiFi.dnsIP(1).toString()+"\n";
+ s+="IP-Modus: "+String(disableFixedPending?"DHCP beim naechsten Funk-/Geraeteneustart":(fixedApplied?"Statisch aktiv":(fixedWanted()?"Statisch gespeichert; ab naechstem Funk-/Geraeteneustart":"DHCP")))+" / feste IP: "+(fixedWanted()?addressOf(fixedNetwork.ip).toString():String("-"))+" / Netzwerkspeicherfehler: "+boolText(networkStorageFault)+"\n";
+ s+="WLAN-Verbindungsversuche: "+String(wifiAttempts)+" / Abbrueche: "+String(wifiDisconnects)+" / Funk-Neustarts: "+String(wifiRadioResets)+" / Reset-Grund: "+String(int(esp_reset_reason()))+"\n";
+ s+="LED: "+String(hm::ledName(statusLedState()))+"\n";
  s+="Push-Folge: 5 / 5 / 5 min, danach bis Push 10 alle 30 min, anschliessend alle 60 min ohne Limit\n";
  s+="Pushs im aktuellen Alarm (API angenommen): "+String(outbox.series.accepted)+"; ";
  if(!outbox.incidentActive)s+="keine aktive Folge\n";
@@ -693,6 +737,10 @@ void home(){
   h+="</div>"+checkField("usetime","Zeitregel aktiv",cfg.alarm.useTime)+checkField("usecount","Zaehlregel aktiv (ODER bei beiden)",cfg.alarm.useCount);
   h+=checkField("pinok","Mikrofon und Originalton vor Ort geprueft (bei jeder Scharfschaltung bestaetigen)",false)+checkField("armed","Scharf schalten (erst nach vollstaendigem Test)",cfg.armed);
   h+="<button>Speichern und neu starten</button></form></section>";
+  h+="<section><h2>Feste LAN-IP</h2><p>Aktuell: "+WiFi.localIP().toString()+"; "+String(fixedApplied?"statisch":(fixedWanted()?"statisch gespeichert":"DHCP"))+". Vor dem Festlegen dieselbe IP im Router fuer diese MAC reservieren. Gateway, Netzmaske und DNS werden unveraendert uebernommen. Wirksam beim naechsten Kaltstart oder Funk-Neustart. Alle anderen Einstellungen bleiben intakt.</p>";
+  if(wifiReady()&&!fixedApplied&&!fixedWanted())h+="<form method='post' action='/network'>"+hidden()+"<label class='check'><input type='checkbox' required name='reserved' value='1'> Aktuelle IP fest fuer dieses Geraet reserviert</label><input type='hidden' name='ip' value='"+WiFi.localIP().toString()+"'><button name='mode' value='fixed'>Aktuelle LAN-IP dauerhaft festlegen</button></form>";
+  if(fixedWanted()||networkStorageFault||fixedApplied)h+="<form method='post' action='/network'>"+hidden()+"<button name='mode' value='dhcp'>DHCP ab naechstem Neustart wieder aktivieren</button></form>";
+  h+="</section>";
   h+="<section><h2>Pushover</h2><form method='post' action='/test'>"+hidden()+"<button>Test-Push in Warteschlange legen</button></form></section>";
   h+="<section><h2>IP-Symcon Connect</h2><p>Optionaler, eigenstaendiger HTTPS-Kanal. Lebenszeichen alle 60 s und bei Zustandswechsel; keine Portfreigabe. Pushover bleibt unabhaengig.</p><form method='post' action='/symcon'>"+hidden();
   h+=checkField("enabled","Symcon aktivieren",symCfg.enabled);
@@ -844,6 +892,24 @@ void testRoute(){
  if(!saveOutbox()){web.send(503,"text/plain","Speicherfehler: Test nur im RAM. Versandversuch kann stattfinden; bei Stromausfall verloeschbar.");return;}
  web.send(200,"text/plain","Test dauerhaft eingereiht. Startseite zeigt Ergebnis. Handy separat pruefen.");
 }
+void networkRoute(){
+ if(!mutation())return;
+ if(otaStarted||restarting||!nvsOK){web.send(409,"text/plain","Netzwerk-Konfiguration derzeit nicht speicherbar.");return;}
+ if(web.arg("mode")=="dhcp"){
+  if(nvs.isKey("netcfg")&&!nvs.remove("netcfg")){networkStorageFault=true;web.send(500,"text/plain","Netzwerk-Konfiguration konnte nicht entfernt werden.");return;}
+  // Keep the live configuration intact until a normal reboot; never clear other NVS keys.
+  networkStorageFault=false;disableFixedPending=true;web.send(200,"text/plain","DHCP ab naechstem Geraeteneustart. WLAN, Pushover, Symcon und Alarmeinstellungen unveraendert.");return;
+ }
+ if(web.arg("mode")!="fixed"||!web.hasArg("reserved")||!wifiReady()||fixedApplied||fixedWanted()||web.arg("ip")!=WiFi.localIP().toString()){
+  web.send(409,"text/plain","Zuerst aktuelle DHCP-IP im Router reservieren und Seite neu laden.");return;
+ }
+ hm::FixedNetwork v{};memcpy(v.ssid,cfg.ssid,sizeof v.ssid);
+ v.ip=addressBytes(WiFi.localIP());v.mask=addressBytes(WiFi.subnetMask());v.gateway=addressBytes(WiFi.gatewayIP());
+ v.dns1=addressBytes(WiFi.dnsIP(0));v.dns2=addressBytes(WiFi.dnsIP(1));
+ if(!v.valid()||addressOf(v.ip)!=WiFi.localIP()||!wifiReady()){web.send(400,"text/plain","Aktuelle Netzparameter ungueltig. Keine Aenderung.");return;}
+ if(!writeNetwork(v)){networkStorageFault=true;web.send(500,"text/plain","Feste IP konnte nicht sicher gespeichert werden.");return;}
+ fixedNetwork=v;disableFixedPending=false;networkStorageFault=false;web.send(200,"text/plain","Feste IP gespeichert. Ab naechstem Kaltstart oder Funk-Neustart aktiv. Keine anderen Einstellungen geaendert.");
+}
 void startAP(){
  WiFi.mode(WIFI_AP_STA);
  if(!apOn){apOn=WiFi.softAP(apName.c_str(),cfg.admin);if(!apOn){Serial.println("Setup-AP konnte nicht gestartet werden.");return;}}
@@ -852,24 +918,56 @@ void startAP(){
  // or after deliberate long button press; Wi-Fi and Pushover secrets are never printed.
  Serial.printf("Setup-WLAN: %s\nAdresse: http://192.168.4.1/\nBenutzer: admin\nEinrichtungscode: %s\n",apName.c_str(),cfg.admin);
 }
+void startStation(){
+ if(!cfg.ssid[0])return;
+ ++wifiAttempts;
+ if(!wifiConfigApplied){
+  if(!WiFi.mode(apOn?WIFI_AP_STA:WIFI_STA)){Serial.println("WLAN-Modus fehlgeschlagen");return;}
+  WiFi.setAutoReconnect(false); // One recovery state machine owns retries.
+  bool wantFixed=fixedWanted();
+  // Core 3.3.7 direct STA config avoids the legacy argument-order heuristic.
+  if(!WiFi.STA.begin()||!(wantFixed?WiFi.STA.config(addressOf(fixedNetwork.ip),addressOf(fixedNetwork.gateway),addressOf(fixedNetwork.mask),addressOf(fixedNetwork.dns1),addressOf(fixedNetwork.dns2)):WiFi.STA.config())){
+   Serial.println("Netzparameter nicht angewendet; Wiederholung geplant");return;
+  }
+  fixedApplied=wantFixed;wifiConfigApplied=true;
+ }
+ WiFi.begin(cfg.ssid,cfg.wifi);
+}
 void manageWifi(){
  uint64_t t=ms();
  if(!digitalRead(BTN)){
    if(!buttonDown)buttonDown=t?t:1;
-   if(!buttonHandled&&t>=buttonDown&&t-buttonDown>=3000){buttonHandled=true;startAP();}
+   if(!buttonHandled&&t>=buttonDown&&t-buttonDown>=3000&&!wifiRecovery.paused()){buttonHandled=true;startAP();}
  }else{buttonDown=0;buttonHandled=false;}
- if(apOn&&t>=apUntil){WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);apOn=false;}
- bool connected=WiFi.status()==WL_CONNECTED;
+ if(apOn&&t>=apUntil&&!wifiRecovery.paused()){WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);apOn=false;}
+ bool connected=wifiReady();
  if(connected&&!wasConnected){
   symSchedule.reconnect(t);
-  // Retry quickly after a genuine outage, but never bypass API Retry-After or 4xx backoff.
   if(!backoffServer&&deliveryDegraded)nextSend=std::min(nextSend,t+2000);
   configTime(0,0,"pool.ntp.org","time.cloudflare.com");Serial.printf("LAN-Adresse: %s\n",WiFi.localIP().toString().c_str());}
- if(connected){disconnectedSince=0;autoAPUsed=false;}
- else {if(!disconnectedSince)disconnectedSince=t?t:1;
-  if(!apOn&&!autoAPUsed&&t>=disconnectedSince&&t-disconnectedSince>=60000){autoAPUsed=true;startAP();}}
+ if(connected){disconnectedSince=0;autoAPUsed=false;nextAutoAP=0;}
+ else {
+  if(wasConnected)++wifiDisconnects;
+  if(!disconnectedSince)disconnectedSince=t?t:1;
+  if(!wifiRecovery.paused()&&!apOn&&!autoAPUsed&&t>=disconnectedSince&&t-disconnectedSince>=60000&&t>=nextAutoAP){
+   nextAutoAP=t+30000;startAP();autoAPUsed=apOn;
+  }
+ }
  wasConnected=connected;
- if(!connected&&cfg.ssid[0]&&t>=nextWifi){WiFi.begin(cfg.ssid,cfg.wifi);nextWifi=t+30000;}
+ // Never cycle the radio during an OTA transfer, a running network send or shutdown.
+ auto action=wifiRecovery.tick(t,connected,cfg.ssid[0]!=0,!otaStarted&&!restarting&&!inFlight&&!symInFlight);
+ if(action==hm::WifiRecovery::CONNECT)startStation();
+ else if(action==hm::WifiRecovery::RESET_RADIO){
+  ++wifiRadioResets;wifiConfigApplied=false;fixedApplied=false;
+  restoreAP=apOn&&t<apUntil;apOn=false;
+  WiFi.disconnect(false,false);WiFi.mode(WIFI_OFF);
+  Serial.println("WLAN ohne Verbindung: Funkmodul neu gestartet; Audio bleibt aktiv.");
+ }else if(action==hm::WifiRecovery::RESUME_RADIO){
+  // The protected setup AP is restored only for the remaining original session.
+  if(restoreAP&&t<apUntil){WiFi.mode(WIFI_AP_STA);apOn=WiFi.softAP(apName.c_str(),cfg.admin);}
+  if(restoreAP&&!apOn&&t<apUntil){autoAPUsed=false;nextAutoAP=t+30000;}
+  restoreAP=false;startStation();
+ }
 }
 // Independent supervisor catches main-task stalls (including slow/blocked HTTP).
 void supervisorTask(void*){
@@ -923,20 +1021,20 @@ void otaFinish(){
 void updateHealthRoute(){
  if(!auth())return;
  auto s=otaReadiness();const esp_partition_t* part=esp_ota_get_running_partition();
- bool ready=s.audioLive&&s.storageOK&&s.tasksReady&&!s.calibrating&&!s.restarting&&WiFi.status()==WL_CONNECTED&&epoch()!=0&&(!cfg.armed||(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)));
+ bool ready=s.audioLive&&s.storageOK&&s.tasksReady&&!s.calibrating&&!s.restarting&&wifiReady()&&epoch()!=0&&(!cfg.armed||(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)));
  String body="{\"version\":\""+String(VERSION)+"\",\"boot\":\""+bootId+"\",\"slot\":"+String(part?part->address:0)+",\"armed\":"+String(cfg.armed)+",\"ready\":"+String(unsigned(ready))+",\"allowed\":"+String(unsigned(hm::updateAllowed(s)))+"}";
  web.sendHeader("Cache-Control","no-store");web.send(200,"application/json",body);
 }
 void serialHealth(){
  auto s=otaReadiness();const esp_partition_t* running=esp_ota_get_running_partition();
  Serial.printf("HMHEALTH version=%s identity=%s armed=%u audio=%u wifi=%u ntp=%u push=%u storage=%u tasks=%u alarm=%u candidate=%u ota=%u offset=%08lx pending=%u ip=%s\n",
- VERSION,hm::APP_ID,unsigned(cfg.armed),unsigned(s.audioLive),unsigned(WiFi.status()==WL_CONNECTED),unsigned(epoch()!=0),unsigned(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)),
+ VERSION,hm::APP_ID,unsigned(cfg.armed),unsigned(s.audioLive),unsigned(wifiReady()),unsigned(epoch()!=0),unsigned(hm::keyValid(cfg.user)&&hm::keyValid(cfg.token)),
  unsigned(s.storageOK),unsigned(s.tasksReady),unsigned(s.alarm),unsigned(s.qualifying),unsigned(esp_ota_get_next_update_partition(nullptr)!=nullptr),running?(unsigned long)running->address:0UL,unsigned(outbox.count),WiFi.localIP().toString().c_str());
 }
 void setup(){
- Serial.begin(115200);delay(700);pinMode(BTN,INPUT_PULLUP);
+ Serial.begin(115200);rgbLedWriteOrdered(LED_PIN,LED_COLOR_ORDER_GRB,38,24,0);delay(700);pinMode(BTN,INPUT_PULLUP);
  WiFi.persistent(false);WiFi.mode(WIFI_STA);
- loadState();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
+ loadState();readNetwork();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
  mainBeatSec.store(uint32_t(ms()/1000));
  notices=xQueueCreate(32,sizeof(hm::Notice));
  pushJobs=xQueueCreate(1,sizeof(NetJob));pushResults=xQueueCreate(1,sizeof(PushResult));
@@ -944,11 +1042,12 @@ void setup(){
  if(xTaskCreatePinnedToCore(supervisorTask,"hm_supervise",4096,nullptr,2,&supervisorHandle,0)!=pdPASS)supervisorHandle=nullptr;
  if(!notices||!pushHandle||!supervisorHandle)storageFault=true;
  if(xTaskCreatePinnedToCore(audioTask,"hm_audio",12288,nullptr,3,&audioHandle,1)!=pdPASS){audioHandle=nullptr;storageFault=true;if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}}
- WiFi.setAutoReconnect(true);
- if(cfg.ssid[0]){WiFi.begin(cfg.ssid,cfg.wifi);nextWifi=ms()+30000;}
+ WiFi.setAutoReconnect(false);
+ // manageWifi starts the first nonblocking attempt after the web server is ready.
  if(!cfg.ssid[0]){autoAPUsed=true;startAP();}
  web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,statusRoute);web.on("/report",HTTP_GET,[]{if(auth()){web.sendHeader("Cache-Control","no-store");web.send(200,"text/plain; charset=utf-8",report());}});
  web.on("/setup-ap",HTTP_POST,[]{if(!mutation())return;startAP();web.send(apOn?200:503,"text/plain",apOn?"Einrichtungs-WLAN aktiv (15 Minuten).":"Einrichtungs-WLAN konnte nicht gestartet werden.");});
+ web.on("/network",HTTP_POST,networkRoute);
  web.on("/ota",HTTP_POST,otaFinish,otaUpload);web.on("/update-health",HTTP_GET,updateHealthRoute);
  web.on("/symcon-status",HTTP_GET,symconStatusRoute);web.on("/symcon",HTTP_POST,symconSave);web.on("/save",HTTP_POST,saveRoute);web.on("/cal",HTTP_POST,calRoute);web.on("/test",HTTP_POST,testRoute);
  web.onNotFound([]{web.send(404,"text/plain","Nicht gefunden");});web.begin();
@@ -958,6 +1057,7 @@ void setup(){
 void loop(){
  mainBeatSec.store(uint32_t(ms()/1000));
  manageWifi();
+ updateStatusLed();
  web.handleClient();
  if(otaStarted&&ms()-otaLastWrite>15000)abortOTA();
  drainNotices();
@@ -974,7 +1074,7 @@ void loop(){
   Serial.println("Audio-Task haengt; Wiederanlauf.");delay(100);ESP.restart();
  }
  if(t-lastPrint>=5000){
-  lastPrint=t;Serial.printf("audio=%d rms=%.1f peak=%.0f wide=%.0f pulses=%lu alarm=%d WLAN=%d Q=%u\n",a.healthy,a.rms,a.peakHz,a.wideHz,(unsigned long)a.pulses,a.active,WiFi.status()==WL_CONNECTED,outbox.count);
+  lastPrint=t;Serial.printf("audio=%d rms=%.1f peak=%.0f wide=%.0f pulses=%lu alarm=%d WLAN=%d Q=%u\n",a.healthy,a.rms,a.peakHz,a.wideHz,(unsigned long)a.pulses,a.active,wifiReady(),outbox.count);
  }
  static char cmd[24];static unsigned pos=0;static bool overflow=false;
  for(unsigned i=0;i<64&&Serial.available();++i){
