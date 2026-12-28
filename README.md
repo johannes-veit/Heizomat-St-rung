@@ -1,6 +1,17 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC7**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+
+## RC7: WLAN-Wiederanlauf, feste LAN-IP, Status-LED und Watchdog
+
+- Firmware 0.2.5-RC7: Konfigurations-/Journal-/Warteschlangenformat, OTA-Slots und signiertes Symcon-Protokoll bleiben unverändert. Kein neuer Kopplungscode. Der Symcon-Modul-Build 10 bleibt unverändert.
+- WLAN: erster Versuch nach Boot, sofort nach Verbindungsverlust, Wiederholung alle 30 s; nach jeweils 120 s ohne nutzbare IPv4-Verbindung Funkmodul aus-/einschalten (1 s Pause). Kein Geräte-Neustart nur wegen WLAN-Ausfall; Audiotask bleibt aktiv. Kein Funkreset während OTA/Versand. Geschütztes Setup-WLAN wie bisher nach 60 s; bei Funkreset für die verbleibende Sitzungszeit wiederhergestellt. Webserver wird neu gebunden.
+- Scheinbar verbundener Funk: nach mindestens drei negativen Transportergebnissen über mindestens 180 s oder fünf Minuten ohne gültige Uhrzeit ist ein begrenzter zusätzlicher Funkreset möglich (höchstens alle 15 min). Eine HTTP-Antwort beendet die Transportfehlerqualifikation. Keine Behauptung, dass ein Cloud-/Router-Ausfall damit behoben werden kann.
+- ESP32-Hardware-Task-Watchdog (90 s, Haupttask und Idle-Tasks) wird bereits vor WLAN/NVS eingerichtet. Unabhängiger Haupttask-Watchdog 90 s, Audio-Watchdog 30 s und Netzwerk-Task-Grenze 60 s samt 15-minütiger Kanalquarantäne bleiben bestehen. Diagnose meldet Watchdog-Status und Funkreparaturen.
+- IP: zunächst weiterhin DHCP. Dieselbe aktuell zugewiesene IP im DHCP-Server für die Stations-MAC reservieren; anschließend in der Weboberfläche unter **Feste LAN-IP** die Reservierung bestätigen und die aktuelle LAN-IP dauerhaft festlegen. Netzmaske, Gateway und DNS werden übernommen. Separate NVS-ID netcfg, an SSID gebunden; aktiv ab Kaltstart/Funkreset. DHCP-Rückkehr über denselben Abschnitt und Neustart möglich. Keine erzwungene fremde Adresse und keine persönlichen Netzwerte im Repository.
+- RGB-LED (K125, GPIO35, GRB): Grün = normal; Gelb = Verbindung fehlt/Start/Update; Rot pulsierend = bestätigter Heizomat-Alarm; Rot/Gelb im Wechsel = Alarm plus Verbindungsfehler; technischer Fehler rot blinkend; Blau = unscharf; Gelb pulsierend = laufende Alarmqualifikation. Farbe/Helligkeit und Kaltstart auf Hardware verifizieren.
+- App-OTA über die vorhandene Weboberfläche, keine Vollflash-/Bootloader-Datei. Hardware-Test Stromausfall, verspätetes WLAN, DHCP-Ausfall mit gespeicherter statischer IP, Alarm, Push und signiertes Lebenszeichen erforderlich.
+- Hosttests: `g++ -std=c++17 -Wall -Wextra -Werror -I libs/firmware/HeizomatMonitor tests/rc7_wifi_recovery_test.cpp -o /tmp/wifi_test && /tmp/wifi_test`; analog `tests/rc7_led_status_test.cpp`.
 
 ## RC4: Symcon Connect TLS
 
