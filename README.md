@@ -1,6 +1,16 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC7**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC8**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+
+## RC8: Prozesssicherheitsprüfung
+
+- Audioerfassung und gespeicherter Zustand werden vor der WLAN-Initialisierung gestartet. Ein passender Watchdog-/Software-Neustart während einer WLAN- oder Weboperation löst beim folgenden Boot eine RTC-basierte Dienstpause aus (WLAN 600 s, Webserver 120 s). Normale Kaltstarts/absichtliche Neustarts bleiben ohne diese Pause. RTC-Speicher ist kein dauerhafter Stromausfallspeicher; echte Hardware-Tests erforderlich.
+- Fehlende Task-Allokationen werden alle 30 s erneut versucht, ohne eine laufende Audioauswertung allein wegen fehlendem LED-/Netzwerk-/Supervisor-Task neu zu starten. Wenn die Audio-Ereignisqueue nicht verfügbar ist, bleiben letzte Alarm-/Fehlerzustände als atomare Fallback-Information sichtbar, Verluste werden gezählt. Der vorhandene 30-s-Audio-Hänger-Watchdog bleibt erhalten.
+- LED-Aufgabe ist von der Hauptschleife getrennt und verwendet einen zeitbegrenzten RMT-Transfer auf GPIO35. Bei länger als 5 s stale Haupttask-Heartbeat wird kein Grün gehalten; bestätigte Alarme behalten Vorrang. RMT-Funktion/Mikrofon und LED-Farben physisch prüfen.
+- Vor/ nach lokalen HTTP-Aufrufen werden Alarmereignisse verarbeitet. Bei neuer Alarmqualifikation, Audio-/Speicherfehler oder fehlerhaftem OTA-Chunk Upload abbrechen. Die Version gilt im OTA-Healthcheck erst als bereit, wenn bei konfiguriertem Symcon eine frische signierte Bestätigung vorliegt.
+- Beschädigte/fehlende Gerätekonfiguration neben bereits gespeicherten Zuständen führt nicht zu Löschung/Überschreiben der bestehenden Alarmwarteschlange; keine stillschweigende neue Inbetriebnahme. Gespeicherte Konfigurations-/Journal-/Queue-Layouts, Symcon-Schlüssel, Pushover, Ton-/Alarmparameter, feste IP und Partitionen unverändert.
+- Abgeschnittene oder konstante Audioframes gelten als fehlerhafte Eingangsdaten; auch starke Sättigung (mindestens 10 % Samples nahe den Wandlergrenzen) darf nicht als gültige Ruhe ausgelegt werden. Alarmparameter bleiben unverändert.
+- Hosttests: `tests/rc8_process_safety_test.cpp` zusätzlich zu den RC7-WLAN-/LED-Tests; alle mit C++17, -Wall -Wextra -Werror bestanden. App-Build mit ESP32-Core 3.3.7 bestanden, 1.215.648-Byte-App, Partitionsimage bytegleich. Die Sicherheitsfunktionen sind keine zertifizierte Sicherheitssteuerung. Reale Unterbrechungstests und Meldeprüfung vor Einsatz erforderlich.
 
 ## RC7: WLAN-Wiederanlauf, feste LAN-IP, Status-LED und Watchdog
 
