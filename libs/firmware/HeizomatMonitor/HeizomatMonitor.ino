@@ -22,7 +22,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC5";
+constexpr const char* VERSION="0.2.5-RC6";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -529,10 +529,11 @@ void sendOne(){
   if(!hm::keyValid(cfg.user)||!hm::keyValid(cfg.token))pushStatus="Pushover-Schluessel fehlen";
   else{
    hm::Notice n=outbox.items[0];
-   // A first acoustic alarm still has priority. Otherwise reserve an
+   // The CURRENT first acoustic alarm still has priority. Historical
+   // alarm notices must not starve live monitoring. Otherwise reserve an
    // occasional overdue heartbeat slot rather than draining an arbitrary
    // backlog first. Both channels still use a single bounded TLS worker.
-   if(n.kind!=hm::PUSH_ALARM&&trySymcon(t,true))return;
+   if(!outbox.isCurrentFirstAlarm(n)&&trySymcon(t,true))return;
    if(!(n.kind==hm::PUSH_REMINDER&&restoredIncident&&t<uint64_t(cfg.alarm.clear)+2000)){
     NetJob job;job.notice=n;
     if(xQueueSend(pushJobs,&job,0)==pdTRUE){inFlight=n.id;pushStarted=t;pushStatus="HTTPS-Versand laeuft";}

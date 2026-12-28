@@ -1,10 +1,17 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC5**, Symcon-Modul 0.2 Build 8. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 9. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## RC4: Symcon Connect TLS
 
 Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem öffentlichen Mozilla-Systemtruststore. Pushover-Truststore unverändert. TLS-Fehlercode im Diagnosebericht und verlängerte Connect-Handshake-Frist; HTTPS-Zertifikats- und HMAC-Prüfung bleiben verpflichtend. Keine Konfigurations-/NVS-Änderung; OTA-App für vorhandenes RC3. Die konkrete Live-Verbindung ist nach dem Update zu prüfen.
+
+## Build 9 / RC6: ereignisgesteuerte Überwachung mit wenig Polling
+
+- Regulärer Symcon-Watchdog nur alle 300 s. Ein frisches signiertes Lebenszeichen setzt eine lokale 65-s-Frist zurück; nur bei fehlendem Empfang folgen lokale Prüfungen im 60-s-Abstand. Fünf echte getrennte Beobachtungen und mindestens 300 s bleiben erforderlich. Kein zusätzlicher Netzwerk-Ping. Normale bestätigte Lebenszeichen bleiben bei 60 s, damit die fünfminütige Ausfallgrenze sinnvoll bleibt.
+- Echte Zustandsänderungen, Wiederverbindung und fällige Pushs lösen eine lokale einmalige Verarbeitung aus (ca. 1 s); die fünfminütige Grundprüfung verzögert daher keinen bestätigten Alarm um weitere fünf Minuten. Bei Ausfall bleiben die 60-s-Nachprüfungen aktiv.
+- UI-Aktualisierung und Push-Zielauflösung außerhalb der Empfangssperre; separate Sperre für Anzeige. Historische Alarmzeit bei NTP-Rückkorrektur verhindert keinen neuen gültigen Empfang; Signatur, Zeitfenster und Replay-Schutz unverändert. Separate 60-s-Wartefrist pro Push-Art verhindert wechselseitiges Umgehen der Wiederholgrenze.
+- RC6: Aktueller Erstalarm bleibt vorrangig; ältere gespeicherte Alarmmeldungen können überfällige Symcon-Lebenszeichen nicht mehr dauerhaft blockieren. Gleiche Konfigurations- und Partitionslayouts, OTA kompatibel.
 
 ## Build 8 / RC5: gemeinsame Zustandslogik und Wiederanlauf
 

@@ -33,7 +33,7 @@ class IPSModuleStrict {
     protected function GetIDForIdent($k){return 12345;}
     protected function SetStatus($s){$this->status=$s;}
     protected function GetValue($k){return $this->values[$k];}
-    protected function SetValue($k,$v){$this->values[$k]=$v;$this->writes[]=$k;}
+    protected function SetValue($k,$v){ensure(!isset($GLOBALS['locks']['JVH_RX_100']),'UI must not hold RX lock');$this->values[$k]=$v;$this->writes[]=$k;}
 }
 function IPS_GetInstanceListByModuleID($id){
     if($id==='{015A6EB8-D6E5-4B93-B496-0D3F77AE9FE1}')return [200];
@@ -83,7 +83,7 @@ class TestableHeizomat extends JVHeizomat {
 $m=new TestableHeizomat();$m->Create();$m->props['QuietEnabled']=false;ensure($m->status===201,'hook unavailable at startup');
 $secret=$m->attrs['Secret'];ensure(strlen($secret)===64,'generated once');
 $GLOBALS['allowHook']=true;$m->attrs['HookRetryAt']=0;$m->Tick();
-ensure($m->status===102&&$m->timers['Watchdog']===10000,'retry correct');
+ensure($m->status===102&&$m->timers['Watchdog']===300000,'retry correct');
 ensure($m->attrs['Secret']===$secret&&str_starts_with($m->GetPairingCode(),'JVH1|https://test-123.ipmagic.de/hook/jvheizomat|'),'pairing unchanged');
 // Auto: no arbitrary routing when multiple visualizations exist.
 ensure(!$m->TestPush()&&$GLOBALS['pushCalls']===0,'ambiguous auto target blocked');
@@ -236,3 +236,19 @@ ensure($m->attrs['HookReady']&&str_contains($m->values['Tile'],'Keine Störung')
 $m->attrs['HookReady']=false;$m->attrs['HookRetryAt']=$m->wall+30;$m->Tick();
 ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->values['Online'],'cached registration hint cannot override recent signed reception');
 echo "PASS: canonical offline after watchdog stall and quiet end; authenticated hook recovery.\n";
+
+// Five-minute periodic watchdog, no fast healthy polling. First missing
+// heartbeat triggers a deadline check, then four real 60 s follow-ups.
+$m->props['QuietEnabled']=false;$m->attrs['State']=json_encode(jvhDefault($n));$p['seq']=0;$p['alarm']=0;$p['alarms']=0;$p['last_alarm']=0;
+feed($m,$p,$n,30000);ensure($m->timers['Watchdog']===300000&&$m->timers['LinkDeadline']===65000&&$m->timers['Reception']===1000,'receipt arms only local deadline and first event');
+$m->Reception();ensure($m->timers['Reception']===0,'reception event is one-shot');
+feed($m,$p,$n+60,30060);ensure($m->timers['Reception']===0&&$m->timers['LinkDeadline']===65000,'healthy heartbeat does not trigger a fast poll');
+$before=$GLOBALS['pushCalls'];
+for($i=65;$i<=245;$i+=60){$m->wall=$n+60+$i;$m->mono=30060+$i;$m->LinkDeadline();ensure($GLOBALS['pushCalls']===$before,'no early deadline push');}
+$m->wall=$n+365;$m->mono=30365;$m->LinkDeadline();
+ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'five spaced deadline checks at 305s');
+feed($m,$p,$n+366,30366);$m->Reception();ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->timers['LinkDeadline']===65000,'reconnection re-arms quiet deadline and refreshes');
+feed($m,$p,$n+370,30370,['alarm'=>1,'alarms'=>1,'last_alarm'=>$n+370]);
+ensure($m->timers['Reception']===1000,'real alarm schedules event, not five-minute polling delay');
+$m->Reception();ensure($GLOBALS['pushCalls']===$before+2,'real alarm immediately handled');
+echo "PASS: sparse watchdog, one-shot events, missing-heartbeat deadline and immediate alarm.\n";

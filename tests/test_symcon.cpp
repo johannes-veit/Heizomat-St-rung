@@ -45,6 +45,10 @@ int main(int argc,char**argv){
  }
  assert(attempts>500&&attempts<750&&offline.stale(86400000));
  offline.reconnect(86400000);assert(offline.due(86405000,state,true));offline.start(86405000,state);offline.finish(86406000,true);assert(!offline.stale(86406000));
+ // A historical queued alarm does not get the same priority as the current first alarm.
+ Outbox q;Notice old;old.id=1;old.kind=PUSH_ALARM;Notice current;current.id=2;current.kind=PUSH_ALARM;
+ q.incidentActive=1;q.series.pendingId=2;assert(!q.isCurrentFirstAlarm(old)&&q.isCurrentFirstAlarm(current));
+ q.series.accepted=1;assert(!q.isCurrentFirstAlarm(current));
  // The overdue slot cannot bypass Retry-After or run continuously
  // between failed attempts; a recovered connection gets periodic service.
  SymSchedule fair;assert(fair.overdueSlot(0,state,true));fair.start(0,state);fair.finish(1000,true);

@@ -169,3 +169,17 @@ $s=jvhDefault($n);$p=baseFrame($n);receive($s,$p,$n,$m);
 receive($s,$p,$n-600,$m+60,['boot'=>'fedcba9876543210','seq'=>1]);
 ck($s['boot']==='fedcba9876543210'&&$s['ts']===$n-600,'large proven receiver clock rollback permits authenticated new boot');
 echo "PASS: canonical offline, late watchdog, bounded retry, large clock rollback recovery.\n";
+
+// A historical alarm timestamp after a clock rollback must not invalidate
+// a fresh signed snapshot. Its envelope still has the unchanged 180 s limit.
+$s=jvhDefault($n);$p=baseFrame($n);
+receive($s,$p,$n,$m,['alarms'=>1,'last_alarm'=>$n+3600]);
+ck($s['lastSeen']===$n&&$s['lastAlarm']===$n+3600,'historical timestamp not freshness');
+ck(incoming($p,$key,$n+181)===null,'expiry unchanged');
+// Alternating failed alarm and technical push attempts cannot defeat the
+// independent 60-second retry cooldown for either category.
+jvhPushResult($s,['kind'=>'alarm'],false,$n);
+jvhPushResult($s,['kind'=>'fault'],false,$n+10);
+ck(!jvhRetryReady($s,'alarm',$n+11)&&!jvhRetryReady($s,'fault',$n+11),'independent retry limits');
+ck(jvhRetryReady($s,'alarm',$n+60)&&!jvhRetryReady($s,'fault',$n+60),'independent expiry');
+echo "PASS: historical alarm time rollback and independent retries.\n";

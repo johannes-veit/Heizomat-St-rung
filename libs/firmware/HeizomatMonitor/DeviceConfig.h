@@ -159,6 +159,7 @@ struct Outbox {
   if(pick==count||pick==0)return false;
   Notice n=items[pick];for(unsigned i=pick;i>0;--i)items[i]=items[i-1];items[0]=n;return true;
  }
+ bool isCurrentFirstAlarm(const Notice& n)const{return incidentActive&&!series.accepted&&series.pendingId==n.id&&n.kind==PUSH_ALARM;}
  void pop(){removeAt(0);}
 };
 constexpr size_t LEGACY_QUEUE_SIZE=offsetof(Outbox,series);

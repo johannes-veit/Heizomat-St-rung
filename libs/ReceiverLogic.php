@@ -11,7 +11,7 @@ function jvhDefault($now) {
             'linkChecks'=>0,'linkFirst'=>0,'linkLast'=>0,'linkLatched'=>false,'rxVerified'=>false,
             'faultMask'=>0,'faultFirst'=>0,'faultLast'=>0,'faultSampleAt'=>0,'faultSamples'=>0,
             'lastPushKind'=>'','lastPushAt'=>0,'lastPushEvidence'=>'',
-            'logicVersion'=>8,'lastAttemptAt'=>0,'lastAttemptKind'=>'','lastAttemptResult'=>'',
+            'logicVersion'=>9,'retryAlarmAt'=>0,'retryOfflineAt'=>0,'retryFaultAt'=>0,'lastAttemptAt'=>0,'lastAttemptKind'=>'','lastAttemptResult'=>'',
             'lastWatchdogAt'=>0,'lastWatchdogMono'=>0,'maxWatchdogGap'=>0];
 }
 function jvhDecode($body,$secret,$now) {
@@ -30,8 +30,9 @@ function jvhDecode($body,$secret,$now) {
         if (!isset($p[$k])||!is_int($p[$k])||$p[$k]<0||$p[$k]>4294967295)return null;
     foreach (['armed','alarm','candidate','audio','storage','push_ok','journal_ok'] as $k)
         if (!isset($p[$k])||!is_int($p[$k])||($p[$k]!==0&&$p[$k]!==1))return null;
-    if (!$p['seq']||!$p['ts']||abs($now-$p['ts'])>180||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate'])||
-        ($p['last_alarm']&&$p['last_alarm']>$p['ts']+180))return null;
+    if (!$p['seq']||!$p['ts']||abs($now-$p['ts'])>180||($p['alarm']&&!$p['armed'])||($p['alarm']&&$p['candidate']))return null;
+    // last_alarm is historical metadata, not the signed snapshot's freshness.
+    // An NTP correction can validly make the historical value later than ts.
     return ['frame'=>$p,'sig'=>$e['sig'],'ack'=>hash_hmac('sha256','ack:'.$e['sig'],$secret)];
 }
 // Returns new, duplicate or stale. Duplicate is ACKed but cannot refresh heartbeat.
@@ -67,8 +68,8 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
         $s['missed']=min(1000000,$s['missed']+1);
     if ($newAlarm&&(!$oldAlarm||$increase>0)) {
         $s['count']=0;$s['due']=$now;$s['retryAt']=0;$s['retryKind']='';
-        $s['alarmQuiet']=$quiet;
-    } elseif (!$newAlarm) {$s['count']=0;$s['due']=0;$s['alarmQuiet']=false;}
+        $s['alarmQuiet']=$quiet;$s['retryAlarmAt']=0;
+    } elseif (!$newAlarm) {$s['count']=0;$s['due']=0;$s['alarmQuiet']=false;$s['retryAlarmAt']=0;}
     else $s['alarmQuiet']=$quiet;
     $s['boot']=$p['boot'];$s['seq']=$p['seq'];$s['ts']=max($watermark,$p['ts']);$s['sig']=$sig;
     // Keep signed snapshot time for diagnostics/replay. Connectivity measures
@@ -82,7 +83,7 @@ function jvhApply(&$s,$decoded,$now,$timeout=300,$mono=null,$quiet=false,$eventQ
     }
     $s['lastSeen']=min($now,$p['ts']);
     $s['rxAt']=$now;$s['rxMono']=$mono??0;$s['rxVerified']=true;
-    $s['offlineSent']=false;
+    $s['offlineSent']=false;$s['retryOfflineAt']=0;
     jvhResetLink($s);$s['linkLatched']=false;
     if ($s['retryKind']==='offline') {$s['retryAt']=0;$s['retryKind']='';}
     $s['counter']=$p['alarms'];$s['lastAlarm']=$p['last_alarm'];$s['alarm']=$newAlarm;$s['armed']=(bool)$p['armed'];
@@ -191,7 +192,7 @@ function jvhResetFault(&$s) {
 function jvhObserveFault(&$s,$t) {
     $bits=jvhFaultBits($s);
     if (!$bits) {
-        jvhResetFault($s);$s['faultSent']=false;
+        jvhResetFault($s);$s['faultSent']=false;$s['retryFaultAt']=0;
         if ($s['retryKind']==='fault') {$s['retryAt']=0;$s['retryKind']='';}
         return;
     }
@@ -202,7 +203,7 @@ function jvhObserveFault(&$s,$t) {
         jvhResetFault($s);
         $s['faultMask']=$bits;$s['faultFirst']=$t;$s['faultLast']=$t;$s['faultSampleAt']=$t;$s['faultSamples']=1;
         $s['faultGeneration']=($s['faultGeneration']+1)%2147483647;
-        $s['faultSent']=false;
+        $s['faultSent']=false;$s['retryFaultAt']=0;
         if ($s['retryKind']==='fault') {$s['retryAt']=0;$s['retryKind']='';}
         return;
     }
@@ -227,15 +228,18 @@ function jvhNormalizeClock(&$s,$now) {
     $changed=false;
     // A wall-clock correction must not suppress a reserved retry for hours.
     if ($s['retryAt']>$now+60) {$s['retryAt']=$now+60;$changed=true;}
+    foreach(['retryAlarmAt','retryOfflineAt','retryFaultAt'] as $key)if($s[$key]>$now+60){$s[$key]=$now+60;$changed=true;}
     $maxWait=$s['count']?jvhInterval($s['count']):0;
     if ($s['alarm']&&$s['due']>$now+$maxWait) {
         $s['due']=$now+$maxWait;$changed=true;
     }
     return $changed;
 }
+function jvhRetryKey($kind) {return ['alarm'=>'retryAlarmAt','offline'=>'retryOfflineAt','fault'=>'retryFaultAt'][$kind]??null;}
 function jvhRetryReady($s,$kind,$now) {
     // A previous failed technical notification must not block an offline or alarm job.
-    return $s['retryKind']!==$kind||$now>=$s['retryAt'];
+    $key=jvhRetryKey($kind);
+    return ($key===null||$now>=$s[$key])&&($s['retryKind']!==$kind||$now>=$s['retryAt']);
 }
 function jvhWatchdog(&$s,$now,$mono) {
     if($s['lastWatchdogMono']>0&&$mono>=$s['lastWatchdogMono'])
@@ -253,6 +257,8 @@ function jvhNextPush($s,$now,$timeout,$mono=null,$quiet=false) {
     return null;
 }
 function jvhPushResult(&$s,$job,$ok,$now) {
+    $key=jvhRetryKey($job['kind']);
+    if($key!==null)$s[$key]=$ok?0:$now+60;
     if (!$ok){$s['pushError']=true;$s['retryAt']=$now+60;$s['retryKind']=$job['kind'];$s['pushResult']='Versand nicht bestaetigt; Wiederholung in 60 s';return;}
     $s['pushError']=false;$s['retryAt']=0;$s['retryKind']='';$s['pushResult']='Symcon hat Push-Auftrag angenommen';
     if ($job['kind']==='alarm') {
