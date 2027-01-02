@@ -1,10 +1,16 @@
 # JVHeizomat – Akustischer Störmelder
 
-M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 10. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
+M5Stack AtomS3U (K125, ESP32-S3, 8 MiB Flash) und IP-Symcon 9.0. Firmware **0.2.5-RC6**, Symcon-Modul 0.2 Build 11. Release-Kandidat; echte Installation und Push-Empfang müssen vor Ort geprüft werden. Der Melder ist zusätzliche Störungsinformation, keine Heizungssteuerung oder Sicherheitseinrichtung.
 
 ## RC4: Symcon Connect TLS
 
 Separater Connect-Truststore mit USERTrust RSA/ECC sowie Sectigo R46/E46 aus dem öffentlichen Mozilla-Systemtruststore. Pushover-Truststore unverändert. TLS-Fehlercode im Diagnosebericht und verlängerte Connect-Handshake-Frist; HTTPS-Zertifikats- und HMAC-Prüfung bleiben verpflichtend. Keine Konfigurations-/NVS-Änderung; OTA-App für vorhandenes RC3. Die konkrete Live-Verbindung ist nach dem Update zu prüfen.
+
+## Build 11: Push-Ruhezeit ohne Nachholmeldungen
+
+- Automatische Symcon-Pushs für Alarm, Offline-Episoden und technische Störungen, die eine Ruhezeit berühren, werden endgültig unterdrückt. Kein Versand bei Ende der Ruhezeit, auch wenn der Zustand noch besteht oder erst nach der Ruhezeit qualifiziert wird. Erst eine neue Episode nach Behebung kann wieder melden.
+- Status, Empfang, Ereigniszähler, Kipppunkte der Offline-Qualifikation, Kopplung, bestehende Einstellungen, Firmware und unabhängiges Pushover bleiben unverändert. Diagnose zeigt den dauerhaften Unterdrückungsstatus der laufenden Episode.
+- Die nachfolgend beschriebenen älteren Builds mit Wiederaufnahme nach Ruhezeit sind ab Build 11 durch diese Regel ersetzt.
 
 ## Build 10: gezielte HTTP-403-Diagnose
 
@@ -38,7 +44,7 @@ Lokal getrennte Ablehnungsgründe für Empfangsschlüssel, JSON-Envelope, HMAC, 
 
 - Bestehende Instanzen im Modul-Control aktualisieren, nicht löschen. Firmware RC4, Kopplung, Push-Ziel und eingestellte Offline-Frist bleiben erhalten. Neue Instanzen: 300 s.
 - Ruhezeit standardmäßig aktiv, 04:45–05:30 Uhr, frei einstellbar (HH:MM, Europe/Berlin, auch über Mitternacht). Ungültige oder gleiche Zeiten deaktivieren die Sperre; man kann sie auch per Checkbox abschalten.
-- Während der Ruhezeit werden keine automatischen Symcon-Push-Aufträge erteilt, auch nicht bei Heizomat-Alarm. Kachel und Empfang bleiben aktiv; Pushover und manuell angeforderter Symcon-Test-Push sind unabhängig. Nach Ende werden weiterhin relevante fällige Meldungen weitergeführt; bereits beendete Störungen werden nach der Ruhezeit nicht nachträglich als Push gemeldet. Offene Nachmeldungen werden während der Ruhezeit verworfen; Ereigniszähler und letzter Alarm bleiben als Diagnose erhalten.
+- Während der Ruhezeit werden keine automatischen Symcon-Push-Aufträge erteilt, auch nicht bei Heizomat-Alarm. Kachel und Empfang bleiben aktiv; Pushover und manuell angeforderter Symcon-Test-Push sind unabhängig. Historisches Verhalten bis Build 10: Nach Ende wurden weiterhin relevante fällige Meldungen weitergeführt. Ab Build 11 werden auch weiterhin bestehende Ruhezeit-Störungen nicht nachgemeldet. Offene Nachmeldungen werden während der Ruhezeit verworfen; Ereigniszähler und letzter Alarm bleiben als Diagnose erhalten.
 - Offline erst nach ununterbrochener, einstellbarer Empfangslücke; frische signierte Sequenz widerruft offene Offline-Meldung. Vor Absendung wird nochmals geprüft; bereits von Symcon angenommene Push-Aufträge können nicht zurückgerufen werden.
 - Versteckte Diagnosevariable „Lebenszeichen und Ruhezeit“ zeigt letzte Empfangszeit, letzte Empfangslücke ab 90 s, größte Lücke und Ruhezeitstatus. Bei Neustart des monotonen Zeitgebers oder Migration wird einmalig eine volle Beobachtungsfrist eingeräumt. Die konkrete Ursache des täglichen Ausfalls kann nur mit echten Empfangsdaten bestimmt werden.
 

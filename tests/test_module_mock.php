@@ -187,10 +187,10 @@ feed($m,$p,$n,$mono);$before=$GLOBALS['pushCalls'];
 for($i=10;$i<=2690;$i+=10){$m->wall=$n+$i;$m->mono=$mono+$i;$m->Tick();}
 ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'quiet offline yellow but silent');
 $m->wall=$n+2700;$m->mono=$mono+2700;$m->Tick();
-ensure($GLOBALS['pushCalls']===$before+1&&$GLOBALS['lastTitle']==='HEIZOMAT OFFLINE','persistent outage sends at 05:30');
-$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'one offline push per outage');
+ensure($GLOBALS['pushCalls']===$before&&json_decode($m->attrs['State'],true)['offlineQuiet'],'persistent quiet outage permanently muted at 05:30');
+$m->Tick();ensure($GLOBALS['pushCalls']===$before,'no catch-up push per quiet outage');
 feed($m,$p,$n+2701,$mono+2701);$m->Tick();
-ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Keine Störung'),'recovery without stale push');
+ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Keine Störung'),'recovery without stale push');
 
 // A recovered connection precisely between reservation and transmission
 // must cancel the push in the actual module (not just pure helper).
@@ -227,15 +227,15 @@ $before=$GLOBALS['pushCalls'];
 for($i=10;$i<=300;$i+=10){$m->wall=$n+$i;$m->mono=20000+$i;$m->Tick();}
 ensure(str_contains($m->values['Tile'],'Verbindung unterbrochen')&&$GLOBALS['pushCalls']===$before,'confirmed quiet outage');
 $m->wall=$n+2700;$m->mono=22700;$m->Tick();
-ensure($GLOBALS['pushCalls']===$before+1&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'offline latch also authorizes push after watchdog stall');
-$m->Tick();ensure($GLOBALS['pushCalls']===$before+1,'no duplicate after timer pause');
+ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'offline latch stays visible but never replays after watchdog stall');
+$m->Tick();ensure($GLOBALS['pushCalls']===$before,'no push after timer pause');
 $m->attrs['HookReady']=false;
 feed($m,$p,$n+2710,22710);
 $m->Tick();
 ensure($m->attrs['HookReady']&&str_contains($m->values['Tile'],'Keine Störung'),'authenticated POST repairs stale hook flag; tile clears');
 $m->attrs['HookReady']=false;$m->attrs['HookRetryAt']=$m->wall+30;$m->Tick();
 ensure(str_contains($m->values['Tile'],'Keine Störung')&&$m->values['Online'],'cached registration hint cannot override recent signed reception');
-echo "PASS: canonical offline after watchdog stall and quiet end; authenticated hook recovery.\n";
+echo "PASS: canonical offline after watchdog stall and quiet end without push; authenticated hook recovery.\n";
 
 // Five-minute periodic watchdog, no fast healthy polling. First missing
 // heartbeat triggers a deadline check, then four real 60 s follow-ups.
@@ -258,3 +258,16 @@ $m->Request('POST','{}');$d=$m->GetReceiveDiagnostic();
 ensure(str_contains($d,'Envelope')&&!str_contains($d,$secret)&&str_contains($d,'Offline-Push bereits angenommen'),'safe live diagnostic');
 ensure($m->response===[403,['error'=>'authentication']],'generic response unchanged');
 echo "PASS: sanitized live receiver diagnostic.\n";
+
+// Build 11: first missing heartbeat during overnight quiet, proof only after 06:00.
+$m->props['QuietEnabled']=true;$m->props['QuietStart']='22:00';$m->props['QuietEnd']='06:00';
+$end=(new DateTimeImmutable('2026-12-27 06:00:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+$m->attrs['State']=json_encode(jvhDefault($end-180));$p['seq']=0;$p['alarm']=0;$p['alarms']=0;$p['last_alarm']=0;
+feed($m,$p,$end-180,40000);$before=$GLOBALS['pushCalls'];
+for($i=60;$i<=300;$i+=60){$m->wall=$end-180+$i;$m->mono=40000+$i;$m->Tick();}
+ensure($GLOBALS['pushCalls']===$before&&str_contains($m->values['Tile'],'Verbindung unterbrochen'),'06:00 crossing does not release quiet offline');
+feed($m,$p,$end+121,40301);$m->Tick();
+for($i=60;$i<=300;$i+=60){$m->wall=$end+121+$i;$m->mono=40301+$i;$m->Tick();}
+ensure($GLOBALS['pushCalls']===$before+1&&$GLOBALS['lastTitle']==='HEIZOMAT OFFLINE','new outage after recovered connection does send');
+ensure($m->attrs['Secret']===$secret,'pairing preserved');
+echo "PASS: overnight quiet crossing, new episode and unchanged pairing.\n";

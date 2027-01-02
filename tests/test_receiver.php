@@ -138,7 +138,8 @@ ck(jvhQuietAt($summer,'04:45','05:30'),'DST time');
 $s=jvhDefault($n);$p=baseFrame($n);receive($s,$p,$n,$m);
 observe($s,$n,$m,2700);
 ck(jvhNextPush($s,$n+2699,300,$m+2699,true)===null,'quiet no push');
-ck(jvhNextPush($s,$n+2700,300,$m+2700,false)['kind']==='offline','persistent outage after quiet');
+ck(jvhObserveQuietPolicy($s,$n+2700,$m+2700,'04:45','05:30'),'quiet overlap found even without a quiet tick');
+ck(jvhOffline($s,$n+2700,300,$m+2700)&&jvhNextPush($s,$n+2700,300,$m+2700,false)===null,'persistent outage after quiet stays silent');
 receive($s,$p,$n+2700,$m+2700);
 ck(jvhNextPush($s,$n+2700,300,$m+2700,false)===null,'recovery no delayed offline push');
 receive($s,$p,$n+2701,$m+2701,['alarm'=>1,'alarms'=>1,'last_alarm'=>$n+2701]);
@@ -149,10 +150,43 @@ $s=jvhDefault($n);$p=baseFrame($n);
 receive($s,$p,$n,$m,['alarm'=>1,'alarms'=>1,'last_alarm'=>$n],true,true);
 ck(jvhNextPush($s,$n,300,$m,true)===null,'quiet confirmed alarm remains silent');
 receive($s,$p,$n+2699,$m+2699,[],true,true);
-ck(jvhNextPush($s,$n+2700,300,$m+2700,false)['kind']==='alarm','fresh continuing alarm after quiet');
+receive($s,$p,$n+2700,$m+2700,[],false,false);
+ck(jvhNextPush($s,$n+2700,300,$m+2700,false)===null,'fresh continuing alarm after quiet stays silent');
 receive($s,$p,$n+2700,$m+2700,['alarm'=>0]);
 ck(jvhNextPush($s,$n+2700,300,$m+2700,false)===null,'completed quiet alarm silent');
-echo "PASS: quiet intervals, boundaries, and current-state-only after quiet.\n";
+// Overnight window: missing heartbeat before end, confirmation after end.
+$end=(new DateTimeImmutable('2026-12-27 06:00:00',new DateTimeZone('Europe/Berlin')))->getTimestamp();
+$s=jvhDefault($end-180);$p=baseFrame($end-180);
+receive($s,$p,$end-180,$m);
+observe($s,$end-180,$m,300);
+jvhObserveQuietPolicy($s,$end+120,$m+300,'22:00','06:00');
+ck($s['offlineQuiet']&&jvhOffline($s,$end+120,300,$m+300)&&jvhNextPush($s,$end+120,300,$m+300)===null,'late confirmation never replays quiet outage');
+receive($s,$p,$end+121,$m+301);
+observe($s,$end+121,$m+301,300);
+jvhObserveQuietPolicy($s,$end+421,$m+601,'22:00','06:00');
+ck(!$s['offlineQuiet']&&jvhNextPush($s,$end+421,300,$m+601)['kind']==='offline','genuine new outage after recovery sends');
+// Delayed signed alarm from quiet versus new counter after quiet.
+$s=jvhDefault($end-60);$p=baseFrame($end-60);
+receive($s,$p,$end+10,$m,['alarm'=>1,'alarms'=>1,'last_alarm'=>$end-30],false,true);
+ck(jvhNextPush($s,$end+10,300,$m)===null,'delayed quiet alarm never sends');
+receive($s,$p,$end+11,$m+1,['alarm'=>0]);
+receive($s,$p,$end+12,$m+2,['alarm'=>1,'alarms'=>2,'last_alarm'=>$end+12]);
+ck(jvhNextPush($s,$end+12,300,$m+2)['kind']==='alarm','new alarm after recovery sends');
+// Technical fault begins quietly, remains active beyond qualification.
+$s=jvhDefault($end-120);$p=baseFrame($end-120);
+for($i=0;$i<=360;$i+=60){
+    receive($s,$p,$end-120+$i,$m+$i,['audio'=>0]);
+    jvhObserveQuietPolicy($s,$end-120+$i,$m+$i,'22:00','06:00');
+}
+ck($s['faultQuiet']&&jvhFaultConfirmed($s,$end+240,$m+360)&&jvhNextPush($s,$end+240,300,$m+360)===null,'quiet technical fault stays silent');
+receive($s,$p,$end+241,$m+361,['audio'=>1]);
+for($i=0;$i<=360;$i+=60){
+    receive($s,$p,$end+242+$i,$m+362+$i,['audio'=>0]);
+    jvhObserveQuietPolicy($s,$end+242+$i,$m+362+$i,'22:00','06:00');
+}
+ck(!$s['faultQuiet']&&jvhNextPush($s,$end+602,300,$m+722)['kind']==='fault','new technical fault after recovery sends');
+ck(!jvhQuietBetween($end,$end+59,'22:00','06:00')&&jvhQuietBetween($end-1,$end,'22:00','06:00'),'exact half-open boundary');
+echo "PASS: quiet intervals, no replay, genuine new events, delayed qualification and technical faults.\n";
 
 // A confirmed outage remains an outage despite an arbitrary later watchdog gap.
 // This was the direct Build 7 mismatch between yellow tile and automatic push.

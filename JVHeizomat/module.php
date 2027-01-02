@@ -121,6 +121,11 @@ class JVHeizomat extends IPSModuleStrict
         return jvhQuietAt($now,$this->ReadPropertyString('QuietStart'),$this->ReadPropertyString('QuietEnd'),$this->ReadPropertyBoolean('QuietEnabled'));
     }
 
+    private function QuietPolicy(array &$s,int $now,int $mono): bool
+    {
+        return jvhObserveQuietPolicy($s,$now,$mono,$this->ReadPropertyString('QuietStart'),$this->ReadPropertyString('QuietEnd'),$this->ReadPropertyBoolean('QuietEnabled'));
+    }
+
     private function ReadState(): array
     {
         $s=json_decode($this->ReadAttributeString('State'),true);
@@ -134,7 +139,9 @@ class JVHeizomat extends IPSModuleStrict
                 if(!array_key_exists($key,$s))$s[$key]=$default[$key];
             $legacy=!array_key_exists('linkChecks',$s);
             $oldLogic=($s['logicVersion']??0)<8;
-            $s['logicVersion']=9;
+            $s['logicVersion']=10;
+            foreach(['offlineQuiet','faultQuiet','faultStartWall'] as $key)
+                if(!array_key_exists($key,$s))$s[$key]=$default[$key];
             foreach(['logicVersion','retryAlarmAt','retryOfflineAt','retryFaultAt','lastAttemptAt','lastAttemptKind','lastAttemptResult','lastWatchdogAt','lastWatchdogMono','maxWatchdogGap'] as $key)
                 if(!array_key_exists($key,$s))$s[$key]=$default[$key];
             if($oldLogic){
@@ -154,7 +161,7 @@ class JVHeizomat extends IPSModuleStrict
             throw new RuntimeException('Empfangszustand beschädigt.');
         foreach($default as $key=>$v) if (gettype($s[$key])!==gettype($v))
             throw new RuntimeException('Empfangszustand beschädigt.');
-        foreach(['seq','ts','lastSeen','created','counter','lastAlarm','remotePushCount','count','due','missed','retryAt','faultGeneration','rxAt','rxMono','lastGapSeconds','lastGapAt','maxGapSeconds','retryAlarmAt','retryOfflineAt','retryFaultAt','linkChecks','linkFirst','linkLast','faultMask','faultFirst','faultLast','faultSampleAt','faultSamples','lastPushAt','lastAttemptAt','lastWatchdogAt','lastWatchdogMono','maxWatchdogGap'] as $key)
+        foreach(['seq','ts','lastSeen','created','counter','lastAlarm','remotePushCount','count','due','missed','retryAt','faultGeneration','rxAt','rxMono','lastGapSeconds','lastGapAt','maxGapSeconds','retryAlarmAt','retryOfflineAt','retryFaultAt','linkChecks','linkFirst','linkLast','faultMask','faultFirst','faultLast','faultSampleAt','faultSamples','lastPushAt','lastAttemptAt','lastWatchdogAt','lastWatchdogMono','maxWatchdogGap','faultStartWall'] as $key)
             if($s[$key]<0)throw new RuntimeException('Empfangszustand beschädigt.');
         if($s['linkChecks']>JVH_REQUIRED_CHECKS||$s['linkFirst']>$s['linkLast']||$s['faultMask']>31||$s['faultSamples']>6||$s['faultFirst']>$s['faultLast']||$s['faultSampleAt']>$s['faultLast'])
             throw new RuntimeException('Empfangszustand beschädigt.');
@@ -219,7 +226,7 @@ class JVHeizomat extends IPSModuleStrict
             ' | Historischer Journal-Zählerreset: '.($s['journalReset']?'JA':'nein').
             ' | Watchdog: '.$format($s['lastWatchdogAt']).', max. Abstand '.$s['maxWatchdogGap'].' s'.
             ' | Letzter WebHook: '.$format($this->ReadAttributeInteger('LastHookAt')).' '.$this->ReadAttributeString('LastHookResult').
-            ' | Ruhezeit: '.($this->QuietAt($now)?'AKTIV – automatische Symcon-Pushs pausiert':'inaktiv'));
+            ' | Ruhezeit: '.($this->QuietAt($now)?'AKTIV – automatische Symcon-Pushs verworfen':'inaktiv'));
         $this->JvhSetChanged('NotificationDiagnostic',($s['lastPushKind']===''?'Noch kein automatischer Push protokolliert':
             $format($s['lastPushAt']).' | '.$s['lastPushKind'].' | '.$s['lastPushEvidence']).
             ' | Letzter Versuch: '.$format($s['lastAttemptAt']).' '.$s['lastAttemptKind'].' '.$s['lastAttemptResult']);
@@ -250,6 +257,7 @@ class JVHeizomat extends IPSModuleStrict
                 jvhObserveLink($s,$now,$this->TimeoutSeconds(),$mono);
                 $changed=true;
             }
+            $changed=$this->QuietPolicy($s,$now,$mono)||$changed;
             if($changed)$this->SaveState($s);
         } catch(Throwable $e){$this->WriteAttributeBoolean('StateFault',true);}
         finally{IPS_SemaphoreLeave($this->LockName());}
@@ -300,8 +308,9 @@ class JVHeizomat extends IPSModuleStrict
             if(abs($now-$decoded['frame']['ts'])>180){$this->WriteAttributeString('LastHookResult','POST abgelehnt: Zeitfenster nach Sperre');$this->JvhReply(403,['error'=>'authentication']);return;}
             $before=$s;$wasFault=$this->ReadAttributeBoolean('StateFault');
             $eventTime=$decoded['frame']['last_alarm'];
-            $result=jvhApply($s,$decoded,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now),$eventTime>0&&$this->QuietAt($eventTime));
+            $result=jvhApply($s,$decoded,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now),$eventTime>0&&jvhQuietBetween($eventTime,$now,$this->ReadPropertyString('QuietStart'),$this->ReadPropertyString('QuietEnd'),$this->ReadPropertyBoolean('QuietEnabled')));
             if($result==='stale'){$this->WriteAttributeString('LastHookResult','POST abgelehnt: alte Sequenz/Boot');$this->JvhReply(409,['error'=>'stale']);return;}
+            if($result==='new')$this->QuietPolicy($s,$now,$mono);
             if($result==='new'||$this->ReadAttributeBoolean('StateFault'))$this->SaveState($s,true);
             if(!$this->ReadAttributeBoolean('HookReady')){
                 $this->WriteAttributeBoolean('HookReady',true);$this->SetStatus(102);
@@ -384,6 +393,7 @@ class JVHeizomat extends IPSModuleStrict
                 if(!IPS_SemaphoreEnter($this->LockName(),1000))return null;
                 try {
                     $s=$this->ReadState();$now=$this->JvhWall();$mono=$this->JvhMono();
+                    if($this->QuietPolicy($s,$now,$mono))$this->SaveState($s);
                     if(!jvhCanSend($s,$job,$now,$this->TimeoutSeconds(),$mono,$this->QuietAt($now))||
                         ($job['kind']!=='offline'&&$this->ReadAttributeBoolean('StateFault')))
                         return null;
@@ -449,7 +459,7 @@ class JVHeizomat extends IPSModuleStrict
                 $clockChanged=jvhNormalizeClock($s,$now);
                 $rxChanged=jvhNormalizeReception($s,$mono);
                 $quiet=$this->QuietAt($now);
-                $quietChanged=$quiet&&jvhObserveQuiet($s);
+                $quietChanged=$this->QuietPolicy($s,$now,$mono);
                 // Clear obsolete retrospective reservations from Build 6.
                 $legacyRetry=$s['retryKind']==='missed';
                 if($legacyRetry){$s['retryAt']=0;$s['retryKind']='';}
@@ -475,7 +485,8 @@ class JVHeizomat extends IPSModuleStrict
                 if($ok===true) {
                     $s['lastPushKind']=$job['kind'];$s['lastPushAt']=$this->JvhWall();$s['lastPushEvidence']=$evidence??'Versand bestätigt';
                 }
-                if($ok===null) {jvhCancel($s,$job);if($this->QuietAt($this->JvhWall()))jvhObserveQuiet($s);}
+                $this->QuietPolicy($s,$this->JvhWall(),$this->JvhMono());
+                if($ok===null) {jvhCancel($s,$job);}
                 elseif($target===$currentTarget) {
                     jvhComplete($s,$job,$ok,$this->JvhWall(),$this->TimeoutSeconds(),$this->JvhMono());
                 } elseif($s['retryAt']===$job['reservedAt']) {
@@ -529,6 +540,7 @@ class JVHeizomat extends IPSModuleStrict
             $out[]='Offline bestaetigt: '.(jvhOffline($s,$now,$this->TimeoutSeconds(),$mono)?'JA':'NEIN');
             $out[]='Offline-Push bereits angenommen fuer diese Episode: '.($s['offlineSent']?'JA':'NEIN');
             $out[]='Push-Ruhezeit aktiv: '.($this->QuietAt($now)?'JA':'NEIN');
+            $out[]='Push dauerhaft unterdrueckt (laufende Episode): Alarm '.($s['alarmQuiet']?'JA':'NEIN').' / Offline '.($s['offlineQuiet']?'JA':'NEIN').' / Technik '.($s['faultQuiet']?'JA':'NEIN');
             $out[]='Letzter Push-Versuch: '.$format($s['lastAttemptAt']).' '.$s['lastAttemptKind'].' '.$s['lastAttemptResult'];
         }catch(Throwable $e){$out[]='Empfangszustand nicht lesbar';}
         finally{IPS_SemaphoreLeave($this->LockName());}
@@ -567,7 +579,7 @@ class JVHeizomat extends IPSModuleStrict
                 ['type'=>'CheckBox','name'=>'QuietEnabled','caption'=>'Tägliche Push-Ruhezeit aktivieren'],
                 ['type'=>'ValidationTextBox','name'=>'QuietStart','caption'=>'Ruhezeit von (HH:MM)','validate'=>'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'],
                 ['type'=>'ValidationTextBox','name'=>'QuietEnd','caption'=>'Ruhezeit bis (HH:MM)','validate'=>'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'],
-                ['type'=>'Label','caption'=>'Ortszeit Deutschland. Auch über Mitternacht. Nur automatische Symcon-Pushs pausieren; Kachel, Überwachung und Pushover bleiben aktiv. Bestehende Störungen werden nach Ende gemeldet. Gleiche oder ungültige Zeiten: keine Ruhezeit.'],
+                ['type'=>'Label','caption'=>'Ortszeit Deutschland. Auch über Mitternacht. Automatische Symcon-Pushs für Ereignisse in der Ruhezeit werden endgültig verworfen. Auch weiter bestehende Störungen bleiben stumm, bis sie beendet sind. Kachel, Überwachung und Pushover bleiben aktiv. Gleiche oder ungültige Zeiten: keine Ruhezeit.'],
                 ['type'=>'Label','caption'=>'Aktuell: '.($this->QuietAt($this->JvhWall())?'Ruhezeit aktiv':'Ruhezeit nicht aktiv')],
                 ['type'=>'Label','caption'=>'Visualisierung: Nur Variable „Heizomat“ in die gewünschte Ansicht übernehmen. Diagnosevariablen nicht verlinken.'],
                 ['type'=>'Label','caption'=>'Kopplungscode privat halten; einmal in der lokalen Stack-Weboberfläche einfügen.']
