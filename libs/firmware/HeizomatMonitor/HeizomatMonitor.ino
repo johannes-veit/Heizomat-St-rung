@@ -1,4 +1,4 @@
-// HEIZOMAT MONITOR 0.2.5 RC8 - AtomS3U K125. Additional alarm only.
+// HEIZOMAT MONITOR 0.2.5 RC10 - AtomS3U K125. Additional alarm only.
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <WiFi.h>
@@ -12,6 +12,8 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_attr.h>
+#include <esp_sntp.h>
+#include "DailyRestart.h"
 #include <atomic>
 #include <time.h>
 #include "DeviceConfig.h"
@@ -28,7 +30,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC9";
+constexpr const char* VERSION="0.2.5-RC10";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41,LED_PIN=35;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -68,6 +70,14 @@ std::atomic<uint32_t> mainBeatSec{0},ledBeatSec{0};
 std::atomic<uint8_t> ledDesired{uint8_t(hm::LedState::Boot)};
 std::atomic<bool> ledDriverOK{false};
 RTC_NOINIT_ATTR volatile uint32_t retainedRiskPhase;
+RTC_NOINIT_ATTR volatile uint32_t retainedPlannedRestart;
+constexpr uint32_t PlannedRestartMagic=0x485a0530;
+bool plannedBoot=false;
+uint32_t lastDailyAttemptEpoch=0;
+bool dailyStorageOK=true;
+uint64_t dailyQuietSince=0,nextDailyCheck=0;
+std::atomic<uint32_t> lastNtpSyncSec{0};
+const char* dailyStatus="Warte auf 05:30 (MEZ/MESZ)";
 struct RiskGuard {
  uint32_t before;
  explicit RiskGuard(hm::RiskPhase phase):before(retainedRiskPhase){retainedRiskPhase=uint32_t(phase);}
@@ -130,8 +140,15 @@ bool writeNetwork(const hm::FixedNetwork& v){
  return nvs.getBytes("netcfg",&check,sizeof check)==sizeof check&&memcmp(&v,&check,sizeof v)==0;
 }
 uint64_t ms(){return uint64_t(esp_timer_get_time()/1000);}
+void ntpSyncCallback(struct timeval*){uint32_t t=uint32_t(ms()/1000);lastNtpSyncSec.store(t?t:1);}
+bool freshDailyClock(uint64_t t){
+ uint32_t synced=lastNtpSyncSec.load(),now=uint32_t(t/1000);
+ return synced&&now>=synced&&now-synced<=hm::DailySyncMaxSec;
+}
 void readCrashGuard(){
  const auto why=esp_reset_reason();
+ plannedBoot=why==ESP_RST_SW&&retainedPlannedRestart==PlannedRestartMagic;
+ retainedPlannedRestart=0;
  const bool warm=why==ESP_RST_SW||why==ESP_RST_PANIC||why==ESP_RST_INT_WDT||why==ESP_RST_TASK_WDT||why==ESP_RST_WDT;
  const auto hold=hm::bootHolds(retainedRiskPhase,warm);
  radioHoldUntil=hold.radio;webHoldUntil=hold.web;
@@ -183,6 +200,7 @@ void audioTask(void*){
  AudioStatus st;
  uint64_t lastPulse=0,lastRead=0,nextInit=0,calEnd=0,calLastPulse=0;
  hm::AudioHealth health(restoredMicFault);
+ hm::PlannedMicGate micGate;
  if(restoredIncident&&cfg.armed)alarm.restoreActive(ms());
  // Independent calibration gate starts at the measurement boundary.
  hm::PulseGate calGate(cfg.tone);
@@ -229,8 +247,9 @@ void audioTask(void*){
   lastRead=t;
   auto hs=health.update(t,!bad);
   st.healthy=hs.usable;
-  if(hs.fault)enqueueAudio(hm::PUSH_MIC_FAULT);
-  if(hs.recovered)enqueueAudio(hm::PUSH_MIC_RECOVERY);
+  auto events=micGate.update(t,plannedBoot&&!restoredMicFault,hs.fault,hs.recovered);
+  if(events.fault)enqueueAudio(hm::PUSH_MIC_FAULT);
+  if(events.recovered)enqueueAudio(hm::PUSH_MIC_RECOVERY);
   if(bad){
    ++st.errors; if(st.calibrating)++cal.errors;
    gate.reset();calGate.reset();alarm.dataGap(t,hs.preserve);
@@ -360,6 +379,11 @@ void drainNotices(){
 }
 void loadState(){
  nvsOK=nvs.begin("heizomat",false);
+ dailyStorageOK=nvsOK;
+ if(nvsOK&&nvs.isKey("dailyreset")){
+  lastDailyAttemptEpoch=nvs.getUInt("dailyreset",UINT32_MAX);
+  if(lastDailyAttemptEpoch==UINT32_MAX||!hm::berlinTime(lastDailyAttemptEpoch).day)dailyStorageOK=false;
+ }
  if(nvsOK){symPauseEpoch=nvs.getUInt("scpause",0);pushPauseEpoch=nvs.getUInt("ppause",0);if(nvs.getBool("sjbad",false))symJournalOK=false;}
  // Preserve the alternative reporting channel during a watchdog quarantine.
  if(pushPauseEpoch)deliveryDegraded=hm::scPauseActive(pushPauseEpoch,epoch(),ms());
@@ -533,7 +557,7 @@ hm::SymState symSnapshot(){
 // The NVS record is read-only here: an intermittent read failure is retried
 // even while sending is blocked. A different key is never adopted silently.
 void checkSymConfig(uint64_t t){
- if(symInFlight||otaStarted||restarting||t<nextSymConfigCheck||(!symCfg.enabled&&symConfigOK))return;
+ if(symInFlight||otaStarted||restarting||t<nextSymConfigCheck||(!symCfg.enabled&&symConfigOK&&symGuard.matches(symCfg)))return;
  nextSymConfigCheck=t+30000;
  hm::SymConfig persisted{};
  bool wasOK=symConfigOK;
@@ -789,6 +813,9 @@ String report(){
  String s="=== HEIZOMAT MONITOR "+String(VERSION)+" ===\nExtra-Stoerungsinformation, keine Heizungssteuerung\n";
  s+="Laufzeit s: "+String(uint32_t(t/1000))+"\nKonfiguriert/scharf: "+boolText(cfg.armed)+"\n";
  s+="Geraetekonfiguration intakt: "+boolText(configIntact)+"\n";
+ auto daily=hm::berlinTime(dailyStorageOK?lastDailyAttemptEpoch:0);
+ char dailyText[32];if(daily.day)snprintf(dailyText,sizeof dailyText,"%08lu %02u:%02u:%02u",(unsigned long)daily.day,unsigned(daily.hour),unsigned(daily.minute),unsigned(daily.second));else strcpy(dailyText,"-");
+ s+="Tagesneustart: 05:30 MEZ/MESZ / letzter Versuch lokal: "+String(dailyText)+" / jetziger Boot geplant: "+boolText(plannedBoot)+" / Speicher intakt: "+boolText(dailyStorageOK)+" / NTP frisch: "+boolText(freshDailyClock(t))+" / "+String(dailyStatus)+"\n";
  s+="Audio intakt: "+boolText(live)+"\nErkennung: "+String(a.active?(cfg.armed?"ALARM":"TESTALARM"):"kein bestaetigtes Alarmmuster")+"\n";
  s+="PDM CLK/DAT: 39/38; Frames: "+String(a.frames)+" Fehler: "+String(a.errors)+" Clipping: "+String(a.clipFrames)+"\n";
  s+="RMS: "+String(a.rms,1)+" Zielpeak: "+String(a.peakHz,0)+" Hz Tonanteil: "+String(a.fraction,2)+" Breitbandpeak (nur unscharf): "+String(a.wideHz,0)+" Hz\n";
@@ -1052,7 +1079,7 @@ void startStation(){
   }
   fixedApplied=wantFixed;wifiConfigApplied=true;
  }
- if(!WiFi.STA.connect(cfg.ssid,cfg.wifi))Serial.println("WLAN-Verbindungsstart fehlgeschlagen; Wiederholung geplant");
+ WiFi.begin(cfg.ssid,cfg.wifi);
 }
 void manageWifi(){
  RiskGuard guard(hm::RiskPhase::Radio);uint64_t t=ms();
@@ -1185,13 +1212,60 @@ void retryMissingTasks(){
   }
  }
 }
+bool dailyAudioQuiet(const AudioStatus& a,uint64_t t){
+ return a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<500&&!a.active&&!a.hit&&
+        !a.count&&!a.qualifyingMs&&!a.calibrating&&!calRequest.load()&&!latestIncident.load()&&
+        !latestFault.load()&&!outbox.incidentActive&&!outbox.micFaultActive;
+}
+hm::DailyInputs dailyInputs(uint64_t t){
+ AudioStatus a=snapshot();t=ms();
+ hm::DailyInputs r{};r.uptime=t;r.armed=cfg.armed;r.clockFresh=freshDailyClock(t);
+ r.quiet=dailyAudioQuiet(a,t);
+ r.quietAge=dailyQuietSince&&t>=dailyQuietSince?t-dailyQuietSince:0;
+ r.healthy=audioHandle&&pushHandle&&supervisorHandle&&notices.load()&&hardwareWatchdogOK&&ledHandle&&ledDriverOK.load()&&!ledFault()&&!deliveryDegraded;
+ r.network=wifiReady()&&webListening&&!apOn&&!wifiRecovery.paused();
+ // Require a recent authenticated, successful heartbeat, beyond one second
+ // to guarantee a distinct new boot timestamp on a normally synced clock.
+ uint64_t age=symSchedule.age(t);
+ r.symConfirmed=!symCfg.enabled||(symConfigOK&&symJournalOK&&symHttp==200&&age>=2000&&age<90000);
+ r.storage=dailyStorageOK&&nvsOK&&configIntact&&!storageFault&&!networkStorageFault&&queueWritable&&!dirty;
+ r.workersIdle=!inFlight&&!symInFlight&&!outbox.count&&!queueDrops.load()&&notices.load()&&uxQueueMessagesWaiting(notices.load())==0;
+ r.serviceIdle=!otaStarted&&!restarting&&!buttonDown;
+ return r;
+}
+void manageDailyRestart(uint64_t t){
+ AudioStatus a=snapshot();t=ms();
+ if(dailyAudioQuiet(a,t)){if(!dailyQuietSince)dailyQuietSince=t?t:1;}else dailyQuietSince=0;
+ if(t<nextDailyCheck)return;
+ nextDailyCheck=t+1000;
+ auto now=epoch();auto local=hm::berlinTime(now);
+ if(!hm::dailyWindow(local,lastDailyAttemptEpoch))return;
+ if(!hm::dailyReady(dailyInputs(t))){dailyStatus="05:30: Schutzbedingung nicht erfuellt";return;}
+ // One persistent date marker before restart, never modify existing NVS records.
+ // Crash or clock rollback cannot produce a reboot loop.
+ if(nvs.putUInt("dailyreset",now)!=sizeof(uint32_t)||nvs.getUInt("dailyreset",UINT32_MAX)!=now){
+  dailyStorageOK=false;dailyStatus="Tagesneustart gesperrt: Marker nicht gespeichert";return;
+ }
+ lastDailyAttemptEpoch=now;
+ drainNotices();
+ if(!hm::dailyWindow(hm::berlinTime(epoch()),0)||!hm::dailyReady(dailyInputs(ms()))){
+  dailyStatus="Neustart abgebrochen: Zustand geaendert; heute nicht wiederholen";return;
+ }
+ dailyStatus="Geplanter Neustart 05:30";
+ Serial.println("HM DAILY RESTART 05:30: Audio ruhig, Versand leer, Einstellungen unveraendert");
+ retainedRiskPhase=uint32_t(hm::RiskPhase::Idle);
+ retainedPlannedRestart=PlannedRestartMagic;
+ ESP.restart();
+}
 void setup(){
+ Serial.begin(115200);Serial.printf("HM BOOT %s reset=%d\n",VERSION,int(esp_reset_reason()));
  readCrashGuard();startHardwareWatchdog();petMain();
- Serial.begin(115200);pinMode(BTN,INPUT_PULLUP);
+ esp_sntp_set_time_sync_notification_cb(ntpSyncCallback);
+ pinMode(BTN,INPUT_PULLUP);
  if(xTaskCreatePinnedToCore(statusLedTask,"hm_led",3072,nullptr,1,&ledHandle,0)!=pdPASS)ledHandle=nullptr;
- loadState();readNetwork();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
+ Serial.println("HM BOOT NVS");loadState();readNetwork();Serial.println("HM BOOT NVS fertig");csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
  petMain();
- retryMissingTasks();
+ retryMissingTasks();Serial.println("HM BOOT Tasks gestartet");
  // Audio and storage are running before manageWifi may initialize the radio.
  web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,statusRoute);web.on("/report",HTTP_GET,[]{if(auth()){web.sendHeader("Cache-Control","no-store");web.send(200,"text/plain; charset=utf-8",report());}});
  web.on("/setup-ap",HTTP_POST,[]{if(!mutation())return;startAP();web.send(apOn?200:503,"text/plain",apOn?"Einrichtungs-WLAN aktiv (15 Minuten).":"Einrichtungs-WLAN konnte nicht gestartet werden.");});
@@ -1212,6 +1286,7 @@ void loop(){
  if(otaStarted&&ms()-otaLastWrite>15000)abortOTA();
  drainNotices();publishLed();
  uint64_t t=ms();
+ manageDailyRestart(t);
  if(restarting&&t>=rebootAt){drainNotices();saveOutbox();ESP.restart();}
  AudioStatus a=snapshot();
  static uint64_t nextTaskRetry=30000;
@@ -1234,4 +1309,5 @@ void loop(){
  }
  delay(5);
 }
+
 
