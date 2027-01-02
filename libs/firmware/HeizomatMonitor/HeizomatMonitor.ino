@@ -458,9 +458,15 @@ bool hmacHex(const char* key,const char* text,char out[65]){
  constexpr char hex[]="0123456789abcdef";
  for(unsigned i=0;i<32;++i){out[i*2]=hex[digest[i]>>4];out[i*2+1]=hex[digest[i]&15];}out[64]=0;return true;
 }
+bool hmacSelfTest(){
+ char result[65];
+ return hmacHex("Jefe","what do ya want for nothing?",result)&&
+ strcmp(result,"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")==0;
+}
 PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  PushResult r;r.sym=true;r.id=frame.seq;
  if(!hm::scValid(config)||!config.enabled){r.code=-1206;return r;}
+ if(!hmacSelfTest()){r.code=-1207;return r;}
  char payload[512],encoded[700],signature[65],ackInput[69],ack[65];
  if(!hm::scPayload(frame,VERSION,payload,sizeof payload)){r.code=-1201;return r;}
  size_t encodedLen=0;
@@ -476,6 +482,7 @@ PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  const char* headers[]={"Retry-After"};http.collectHeaders(headers,1);
  if(!http.begin(tls,config.url)){r.code=-1205;return r;}
  String body=String("{\"p\":\"")+encoded+"\",\"sig\":\""+signature+"\"}";
+ if(body.length()!=encodedLen+64+17){http.end();tls.stop();r.code=-1208;return r;}
  http.addHeader("Content-Type","application/json");
  r.code=http.POST(body);
  if(r.code<0){char detail[160];r.tlsError=tls.lastError(detail,sizeof detail);}
@@ -518,7 +525,11 @@ bool trySymcon(uint64_t t,bool overdueOnly=false){
  if(overdueOnly?!symSchedule.overdueSlot(t,state,true):!symSchedule.due(t,state,true))return false;
  // Acoustic qualification runs independently; don't suppress healthy
  // heartbeats for an indefinitely fluctuating near-threshold candidate.
- NetJob job;job.sym=true;job.config=symCfg;job.frame.state=state;job.frame.epoch=epoch();
+ hm::SymConfig persisted{};
+ if(!nvsOK||nvs.getBytes("scfg",&persisted,sizeof persisted)!=sizeof persisted||!hm::scValid(persisted)||memcmp(&persisted,&symCfg,sizeof persisted)!=0){
+  symConfigOK=false;symStatus="Symcon-Konfiguration RAM/NVS abweichend; Versand gesperrt";return false;
+ }
+ NetJob job;job.sym=true;job.config=persisted;job.frame.state=state;job.frame.epoch=epoch();
  if(++symSeq==0)++symSeq;job.frame.seq=symSeq;bootId.toCharArray(job.frame.boot,sizeof job.frame.boot);
  if(xQueueSend(pushJobs,&job,0)!=pdTRUE)return false;
  symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";++symAttempts;return true;
@@ -1131,6 +1142,7 @@ void serialHealth(){
 void retryMissingTasks(){
  // Handles are only created here (and the LED at early boot); never delete
  // a live task or queue. Failure of an auxiliary task must not reset audio.
+ if(!notices)notices=xQueueCreate(32,sizeof(hm::Notice));
  if(!pushHandle){
   if(!pushJobs)pushJobs=xQueueCreate(1,sizeof(NetJob));
   if(!pushResults)pushResults=xQueueCreate(1,sizeof(PushResult));
@@ -1180,7 +1192,7 @@ void loop(){
  static uint64_t nextTaskRetry=30000;
  if(t>=nextTaskRetry){
   nextTaskRetry=t+30000;
-  if(!audioHandle||!pushHandle||!supervisorHandle||!ledHandle)retryMissingTasks();
+  if(!notices||!audioHandle||!pushHandle||!supervisorHandle||!ledHandle)retryMissingTasks();
  }
  if(audioHandle&&((a.beat&&t>=a.beat&&t-a.beat>30000)||(!a.beat&&t>=audioStartedAt&&t-audioStartedAt>30000))){
   if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}
