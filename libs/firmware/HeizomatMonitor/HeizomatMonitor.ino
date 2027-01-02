@@ -38,16 +38,20 @@ hm::Outbox outbox;
 Preferences nvs;
 WebServer web(80);
 I2SClass mic;
-QueueHandle_t notices=nullptr;
+std::atomic<QueueHandle_t> notices{nullptr};
 TaskHandle_t audioHandle=nullptr,pushHandle=nullptr,supervisorHandle=nullptr,ledHandle=nullptr;
 QueueHandle_t pushJobs=nullptr,pushResults=nullptr;
-struct PushResult {uint32_t id=0;int code=0,tlsError=0;uint32_t retrySec=0;bool accepted=false,sym=false;};
+struct PushResult {uint32_t id=0;int code=0,tlsError=0;uint32_t retrySec=0;bool accepted=false,sym=false;char keyFingerprint[17]{};};
 struct NetJob {hm::Notice notice{};hm::SymFrame frame{};hm::SymConfig config{};bool sym=false;};
 hm::SymConfig symCfg;
+hm::SymConfigGuard symGuard;
+uint64_t nextSymConfigCheck=0;
+uint32_t symConfigReadErrors=0,symAuthErrors=0,symLocalErrors=0,symAckErrors=0;
+char symKeyFingerprint[17]{};
 hm::SymJournal symJournal;
 hm::SymSchedule symSchedule;
 bool symInFlight=false,symJournalOK=true,symConfigOK=true;
-uint64_t symStarted=0,lastClockRetry=0;
+uint64_t symStarted=0;
 uint32_t symAttempts=0,symAccepted=0;
 uint32_t symSeq=0,symPauseEpoch=0,pushPauseEpoch=0;
 int symHttp=0,symTlsError=0;
@@ -162,7 +166,8 @@ void enqueueAudio(hm::Kind k){
  if(k==hm::PUSH_ALARM||k==hm::LOCAL_QUIET)latestIncident.store(k==hm::PUSH_ALARM);
  if(k==hm::PUSH_MIC_FAULT||k==hm::PUSH_MIC_RECOVERY)latestFault.store(k==hm::PUSH_MIC_FAULT);
  hm::Notice v;v.kind=k;v.epoch=epoch();
- if(!notices||xQueueSend(notices,&v,0)!=pdTRUE)queueDrops.fetch_add(1);
+ QueueHandle_t q=notices.load();
+ if(!q||xQueueSend(q,&v,0)!=pdTRUE)queueDrops.fetch_add(1);
 }
 String randomHex(unsigned bytes){String s;for(unsigned i=0;i<bytes;++i){uint8_t b=esp_random()&255;char h[3];snprintf(h,sizeof h,"%02x",b);s+=h;}return s;}
 void calPulse(CalSummary& c,uint32_t len,uint32_t period){
@@ -337,7 +342,8 @@ bool addNotice(hm::Kind kind,uint32_t tm){
 void drainNotices(){
  if(!configIntact)return;
  hm::Notice n;
- while(notices&&xQueueReceive(notices,&n,0)==pdTRUE)addNotice(n.kind,n.epoch);
+ QueueHandle_t q=notices.load();
+ while(q&&xQueueReceive(q,&n,0)==pdTRUE)addNotice(n.kind,n.epoch);
  uint32_t drops=queueDrops.exchange(0);
  if(drops){
   outbox.lose(drops);dirty=true;if(symCfg.enabled)flagSymJournalFault();
@@ -359,9 +365,10 @@ void loadState(){
  if(pushPauseEpoch)deliveryDegraded=hm::scPauseActive(pushPauseEpoch,epoch(),ms());
  if(nvsOK&&nvs.isKey("scfg")){
   hm::SymConfig c{};
-  if(nvs.getBytesLength("scfg")==sizeof c&&nvs.getBytes("scfg",&c,sizeof c)==sizeof c&&hm::scValid(c))symCfg=c;
+  if(nvs.getBytesLength("scfg")==sizeof c&&nvs.getBytes("scfg",&c,sizeof c)==sizeof c&&hm::scValid(c)){symCfg=c;symGuard.remember(c);}
   else symConfigOK=false;
- }
+ }else if(nvsOK)symGuard.remember(symCfg);
+ else symConfigOK=false;
  if(nvsOK&&nvs.isKey("sjournal")){
   hm::SymJournal j{};
   if(nvs.getBytesLength("sjournal")==sizeof j&&nvs.getBytes("sjournal",&j,sizeof j)==sizeof j&&j.valid())symJournal=j;
@@ -461,13 +468,18 @@ bool hmacHex(const char* key,const char* text,char out[65]){
 bool hmacSelfTest(){
  char result[65];
  return hmacHex("Jefe","what do ya want for nothing?",result)&&
- strcmp(result,"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")==0;
+ strcmp(result,"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")==0&&
+ hmacHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","dGVzdA==",result)&&
+ strcmp(result,"e7a65f89b04e3d4d4ec367168fd495aa0b003d4bfdc05ad11fac16ca2e565120")==0;
 }
 PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  PushResult r;r.sym=true;r.id=frame.seq;
  if(!hm::scValid(config)||!config.enabled){r.code=-1206;return r;}
  if(!hmacSelfTest()){r.code=-1207;return r;}
  char payload[512],encoded[700],signature[65],ackInput[69],ack[65];
+ char fingerprint[65];
+ if(!hmacHex(config.secret,"JVH-DIAG-KEY-V1",fingerprint)){r.code=-1207;return r;}
+ memcpy(r.keyFingerprint,fingerprint,16);
  if(!hm::scPayload(frame,VERSION,payload,sizeof payload)){r.code=-1201;return r;}
  size_t encodedLen=0;
  if(mbedtls_base64_encode((unsigned char*)encoded,sizeof encoded,&encodedLen,(const unsigned char*)payload,strlen(payload))!=0||encodedLen>=sizeof encoded){r.code=-1202;return r;}
@@ -481,10 +493,12 @@ PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
  const char* headers[]={"Retry-After"};http.collectHeaders(headers,1);
  if(!http.begin(tls,config.url)){r.code=-1205;return r;}
- String body=String("{\"p\":\"")+encoded+"\",\"sig\":\""+signature+"\"}";
- if(body.length()!=encodedLen+64+17){http.end();tls.stop();r.code=-1208;return r;}
+ // Send precisely the bytes signed above, without dynamic String assembly.
+ char body[800];
+ int bodyLen=snprintf(body,sizeof body,"{\"p\":\"%s\",\"sig\":\"%s\"}",encoded,signature);
+ if(bodyLen<0||size_t(bodyLen)!=encodedLen+64+17||size_t(bodyLen)>=sizeof body){http.end();tls.stop();r.code=-1208;return r;}
  http.addHeader("Content-Type","application/json");
- r.code=http.POST(body);
+ r.code=http.POST(reinterpret_cast<uint8_t*>(body),size_t(bodyLen));
  if(r.code<0){char detail[160];r.tlsError=tls.lastError(detail,sizeof detail);}
  long retry=http.header("Retry-After").toInt();if(retry>0)r.retrySec=uint32_t(std::min<long>(retry,3600));
  // A temporary timing/sequence rejection can heal quickly after NTP or
@@ -493,8 +507,8 @@ PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  else if(r.code>=400&&r.code<500&&r.code!=429)r.retrySec=std::max<uint32_t>(120,r.retrySec);
  if(r.code==200&&http.getSize()<=2048){
   BoundedReply reply;int written=http.writeToStream(&reply);
-  String expected=String("{\"ack\":\"")+ack+"\"}";
-  r.accepted=!reply.failed&&written>0&&size_t(written)==reply.used&&expected==reply.data;
+  char expected[80];snprintf(expected,sizeof expected,"{\"ack\":\"%s\"}",ack);
+  r.accepted=!reply.failed&&written>0&&size_t(written)==reply.used&&strcmp(expected,reply.data)==0;
  }
  http.end();tls.stop();return r;
 }
@@ -512,9 +526,22 @@ hm::SymState symSnapshot(){
  s.armed=cfg.armed;s.alarm=cfg.armed&&(a.active||outbox.incidentActive||latestIncident.load());
  s.candidate=cfg.armed&&!s.alarm&&(a.qualifyingMs>0||a.count>0);
  s.audio=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- s.storage=configIntact&&nvsOK&&!storageFault&&!networkStorageFault&&queueWritable&&!dirty&&notices&&audioHandle&&supervisorHandle&&hardwareWatchdogOK&&!ledFault();
+ s.storage=configIntact&&nvsOK&&!storageFault&&!networkStorageFault&&queueWritable&&!dirty&&notices.load()&&audioHandle&&supervisorHandle&&hardwareWatchdogOK&&!ledFault();
  s.pushOK=!deliveryDegraded&&pushHandle&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  s.journalOK=symJournalOK&&symConfigOK;s.alarms=symJournal.count;s.lastAlarm=symJournal.lastAlarm;s.accepted=outbox.series.accepted;return s;
+}
+// The NVS record is read-only here: an intermittent read failure is retried
+// even while sending is blocked. A different key is never adopted silently.
+void checkSymConfig(uint64_t t){
+ if(symInFlight||otaStarted||restarting||t<nextSymConfigCheck||(!symCfg.enabled&&symConfigOK))return;
+ nextSymConfigCheck=t+30000;
+ hm::SymConfig persisted{};
+ bool wasOK=symConfigOK;
+ if(!nvsOK||nvs.getBytesLength("scfg")!=sizeof persisted||nvs.getBytes("scfg",&persisted,sizeof persisted)!=sizeof persisted||!symGuard.verify(persisted,symCfg)){
+  symConfigOK=false;++symConfigReadErrors;symStatus="Symcon-Konfiguration nicht verifiziert; erneute Pruefung geplant";return;
+ }
+ symConfigOK=true;
+ if(!wasOK)symStatus="Symcon-Konfiguration wieder verifiziert; normales Lebenszeichen";
 }
 bool trySymcon(uint64_t t,bool overdueOnly=false){
  if(!symCfg.enabled||!symConfigOK||symInFlight||inFlight||restarting||otaStarted||!pushHandle||!epoch()||!wifiReady())return false;
@@ -525,11 +552,8 @@ bool trySymcon(uint64_t t,bool overdueOnly=false){
  if(overdueOnly?!symSchedule.overdueSlot(t,state,true):!symSchedule.due(t,state,true))return false;
  // Acoustic qualification runs independently; don't suppress healthy
  // heartbeats for an indefinitely fluctuating near-threshold candidate.
- hm::SymConfig persisted{};
- if(!nvsOK||nvs.getBytes("scfg",&persisted,sizeof persisted)!=sizeof persisted||!hm::scValid(persisted)||memcmp(&persisted,&symCfg,sizeof persisted)!=0){
-  symConfigOK=false;symStatus="Symcon-Konfiguration RAM/NVS abweichend; Versand gesperrt";return false;
- }
- NetJob job;job.sym=true;job.config=persisted;job.frame.state=state;job.frame.epoch=epoch();
+ if(!symGuard.matches(symCfg)){symConfigOK=false;nextSymConfigCheck=0;symStatus="Symcon-RAM-Konfiguration wird neu geprueft";return false;}
+ NetJob job;job.sym=true;job.config=symCfg;job.frame.state=state;job.frame.epoch=epoch();
  if(++symSeq==0)++symSeq;job.frame.seq=symSeq;bootId.toCharArray(job.frame.boot,sizeof job.frame.boot);
  if(xQueueSend(pushJobs,&job,0)!=pdTRUE)return false;
  symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";++symAttempts;return true;
@@ -563,9 +587,10 @@ void sendOne(){
    if(!symInFlight||r.id!=symSeq){symStatus="Interner Symcon-Queue-Konflikt";saveOutbox();ESP.restart();return;}
    symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
    if(r.accepted)++symAccepted;
-   if((r.code==409)&&(!lastClockRetry||t-lastClockRetry>=120000)){
-    lastClockRetry=t?t:1;RiskGuard guard(hm::RiskPhase::Radio);configTime(0,0,"pool.ntp.org","time.cloudflare.com");
-   }
+   if(r.code==403)++symAuthErrors;
+   if(r.code<=-1200)++symLocalErrors;
+   if(r.code==200&&!r.accepted)++symAckErrors;
+   if(r.keyFingerprint[0])memcpy(symKeyFingerprint,r.keyFingerprint,sizeof symKeyFingerprint);
    symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":(r.code==403?"Symcon HTTP 403: Anfrage abgelehnt; Authentifizierung pruefen":"Symcon nicht bestaetigt; Wiederholung geplant");
   }else{
   if(inFlight!=r.id||!outbox.count||outbox.items[0].id!=r.id){
@@ -655,7 +680,7 @@ hm::PanelView currentPanel(){
  p.configFault=!configIntact;
  p.qualifying=a.qualifyingMs>0||a.count>0;
  p.audioLive=a.healthy&&a.lastGood&&t>=a.lastGood&&t-a.lastGood<1000&&!latestFault.load()&&!outbox.micFaultActive;
- p.servicesReady=configIntact&&hardwareWatchdogOK&&!storageFault&&!networkStorageFault&&!deliveryDegraded&&ledHandle&&ledDriverOK.load()&&!ledFault()&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&!symSchedule.stale(t)))&&audioHandle&&pushHandle&&supervisorHandle&&notices&&
+ p.servicesReady=configIntact&&hardwareWatchdogOK&&!storageFault&&!networkStorageFault&&!deliveryDegraded&&ledHandle&&ledDriverOK.load()&&!ledFault()&&symConfigOK&&(!symCfg.enabled||(symJournalOK&&!symSchedule.stale(t)))&&audioHandle&&pushHandle&&supervisorHandle&&notices.load()&&
    wifiReady()&&epoch()!=0&&hm::keyValid(cfg.user)&&hm::keyValid(cfg.token);
  p.restarting=restarting||otaStarted;
  return hm::panelView(p);
@@ -726,7 +751,7 @@ hm::LedState statusLedState(){
  bool online=wifiReady()&&epoch()!=0&&(!symCfg.enabled||(symConfigOK&&!symSchedule.stale(t)));
  bool starting=t<3000||restarting||otaStarted;
  bool technical=!configIntact||!hardwareWatchdogOK||networkStorageFault||storageFault||ledFault()||
-   (cfg.armed&&(!audioLive||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices||!symConfigOK||(symCfg.enabled&&!symJournalOK)));
+   (cfg.armed&&(!audioLive||deliveryDegraded||!audioHandle||!pushHandle||!supervisorHandle||!notices.load()||!symConfigOK||(symCfg.enabled&&!symJournalOK)));
  return hm::ledState(starting,cfg.armed||(!configIntact&&outbox.incidentActive),alarm,online,technical,a.qualifyingMs>0||a.count>0);
 }
 void publishLed(){ledDesired.store(uint8_t(statusLedState()));}
@@ -790,6 +815,7 @@ String report(){
  s+="Symcon aktiviert: "+boolText(symCfg.enabled)+" / Konfiguration intakt: "+boolText(symConfigOK)+" / Journal intakt: "+boolText(symJournalOK)+"\n";
  if(symCfg.enabled){uint64_t age=symSchedule.age(t);s+="Symcon: "+symStatus+" / HTTP "+String(symHttp)+" / TLS Fehlercode "+String(symTlsError)+" / letzte Bestaetigung s: "+(age==UINT64_MAX?String("nie"):String(uint32_t(age/1000)))+" / Alarmzaehler "+String(symJournal.count)+"\n";s+="Symcon Versuche/Bestaetigungen: "+String(symAttempts)+"/"+String(symAccepted)+" / naechster Versuch in "+String(uint32_t(symSchedule.waitMs(t)/1000))+" s / Quarantaene: "+boolText(hm::scPauseActive(symPauseEpoch,epoch(),t))+"\n";}
 
+ s+="Symcon Diagnose: HTTP403 "+String(symAuthErrors)+" / lokale Fehler "+String(symLocalErrors)+" / Antwortsignaturfehler "+String(symAckErrors)+" / Konfigurations-Lesefehler "+String(symConfigReadErrors)+" / Schluessel-Fingerprint "+String(symKeyFingerprint[0]?symKeyFingerprint:"-")+"\n";
  s+="Push: "+pushStatus+" / HTTP "+String(lastHttp)+" / zuletzt angenommen ID "+String(lastAccepted)+" / Warteschlange "+String(outbox.count)+" / verlorene Ereignisse "+String(outbox.lost)+"\n";
  s+="Gespeicherte Mikrofonstoerung: "+boolText(outbox.micFaultActive)+"\n";
  s+="Versand-Task bereit: "+boolText(pushHandle!=nullptr)+" / Laufende ID "+String(inFlight)+" / letzter Test angenommen ID "+String(lastTestAccepted)+"\n";
@@ -935,7 +961,7 @@ void symconSave(){
  }else if(!copyField("url",c.url,true)||!copyField("secret",c.secret,true)||!hm::scValid(c)){badConfig();return;}
  if(!saveSymConfig(c)){symConfigOK=false;web.send(500,"text/plain","Symcon-Konfiguration nicht sicher gespeichert. Pushover unveraendert.");return;}
  // No reboot, no scharfschaltung changes, immutable config during worker use.
- symCfg=c;symConfigOK=true;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symAttempts=0;symAccepted=0;symHttp=0;symTlsError=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
+ symCfg=c;symGuard.remember(c);symConfigOK=true;nextSymConfigCheck=0;symKeyFingerprint[0]=0;symPauseEpoch=0;if(nvsOK&&nvs.isKey("scpause"))nvs.remove("scpause");symSchedule=hm::SymSchedule{};symAttempts=0;symAccepted=0;symHttp=0;symTlsError=0;symStatus=c.enabled?"Warte auf HTTPS-Bestaetigung":"Deaktiviert";
  web.sendHeader("Location","/");web.send(303,"text/plain","Symcon gespeichert. Kein Neustart.");
 }
 void saveRoute(){
@@ -1026,7 +1052,7 @@ void startStation(){
   }
   fixedApplied=wantFixed;wifiConfigApplied=true;
  }
- WiFi.begin(cfg.ssid,cfg.wifi);
+ if(!WiFi.STA.connect(cfg.ssid,cfg.wifi))Serial.println("WLAN-Verbindungsstart fehlgeschlagen; Wiederholung geplant");
 }
 void manageWifi(){
  RiskGuard guard(hm::RiskPhase::Radio);uint64_t t=ms();
@@ -1061,7 +1087,7 @@ void manageWifi(){
  wasConnected=connected;
  // Never cycle the radio during an OTA transfer, a running network send or shutdown.
  bool transportDue=connected&&transportRecovery.due(t,epoch()!=0);
- auto action=wifiRecovery.tick(t,connected,cfg.ssid[0]!=0,!otaStarted&&!restarting&&!inFlight&&!symInFlight,transportDue);
+ auto action=wifiRecovery.tick(t,connected,cfg.ssid[0]!=0,!otaStarted&&!restarting&&!inFlight&&!symInFlight,transportDue,wifiConfigApplied&&WiFi.STA.connected()&&!connected);
  if(action==hm::WifiRecovery::CONNECT)startStation();
  else if(action==hm::WifiRecovery::RESET_RADIO){
   ++wifiRadioResets;wifiConfigApplied=false;fixedApplied=false;
@@ -1092,7 +1118,7 @@ hm::UpdateReadiness otaReadiness(){
  p.alarm=a.active||outbox.incidentActive||latestIncident.load();
  p.qualifying=a.qualifyingMs>0||a.count>0||a.hit;
  p.storageOK=configIntact&&nvsOK&&!storageFault&&queueWritable&&!dirty;
- p.tasksReady=audioHandle&&pushHandle&&supervisorHandle&&notices;
+ p.tasksReady=audioHandle&&pushHandle&&supervisorHandle&&notices.load();
  p.calibrating=a.calibrating||calRequest.load()!=0;
  p.busy=inFlight!=0||outbox.count!=0||symInFlight;p.restarting=restarting;return p;
 }
@@ -1142,7 +1168,7 @@ void serialHealth(){
 void retryMissingTasks(){
  // Handles are only created here (and the LED at early boot); never delete
  // a live task or queue. Failure of an auxiliary task must not reset audio.
- if(!notices)notices=xQueueCreate(32,sizeof(hm::Notice));
+ if(!notices.load())notices.store(xQueueCreate(32,sizeof(hm::Notice)));
  if(!pushHandle){
   if(!pushJobs)pushJobs=xQueueCreate(1,sizeof(NetJob));
   if(!pushResults)pushResults=xQueueCreate(1,sizeof(PushResult));
@@ -1165,7 +1191,6 @@ void setup(){
  if(xTaskCreatePinnedToCore(statusLedTask,"hm_led",3072,nullptr,1,&ledHandle,0)!=pdPASS)ledHandle=nullptr;
  loadState();readNetwork();csrf=randomHex(16);bootId=randomHex(8);apName="HEIZOMAT-"+String(uint32_t(ESP.getEfuseMac()&0xffffff),HEX);
  petMain();
- notices=xQueueCreate(32,sizeof(hm::Notice));
  retryMissingTasks();
  // Audio and storage are running before manageWifi may initialize the radio.
  web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,statusRoute);web.on("/report",HTTP_GET,[]{if(auth()){web.sendHeader("Cache-Control","no-store");web.send(200,"text/plain; charset=utf-8",report());}});
@@ -1180,7 +1205,7 @@ void setup(){
 void loop(){
  petMain();
  drainNotices();manageReminder();
- manageWifi();publishLed();sendOne();
+ manageWifi();checkSymConfig(ms());publishLed();sendOne();
  if(webListening&&!wifiRecovery.paused()){
   RiskGuard guard(hm::RiskPhase::Web);web.handleClient();
  }
@@ -1192,7 +1217,7 @@ void loop(){
  static uint64_t nextTaskRetry=30000;
  if(t>=nextTaskRetry){
   nextTaskRetry=t+30000;
-  if(!notices||!audioHandle||!pushHandle||!supervisorHandle||!ledHandle)retryMissingTasks();
+  if(!notices.load()||!audioHandle||!pushHandle||!supervisorHandle||!ledHandle)retryMissingTasks();
  }
  if(audioHandle&&((a.beat&&t>=a.beat&&t-a.beat>30000)||(!a.beat&&t>=audioStartedAt&&t-audioStartedAt>30000))){
   if(cfg.armed){addNotice(hm::PUSH_MIC_FAULT,epoch());saveOutbox();}
@@ -1209,3 +1234,4 @@ void loop(){
  }
  delay(5);
 }
+

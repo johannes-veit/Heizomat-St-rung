@@ -12,7 +12,9 @@ struct SymConfig {
  uint8_t enabled=0,reserved[2]{};
 };
 inline bool scHex(const char* x,size_t len) {
- if(!x||strlen(x)!=len)return false;
+ if(!x)return false;
+ for(size_t i=0;i<len;++i)if(!x[i])return false;
+ if(x[len]!=0)return false;
  for(size_t i=0;i<len;++i)if(!((x[i]>='0'&&x[i]<='9')||(x[i]>='a'&&x[i]<='f')))return false;
  return true;
 }
@@ -35,6 +37,20 @@ inline bool scValid(const SymConfig& c){
  if(c.secret[0]&&!scHex(c.secret,64))return false;
  return !c.enabled||(c.url[0]&&c.secret[0]);
 }
+// Keep the RC8 storage layout unchanged. A valid read may recover a
+// transient NVS error, but may never silently replace a previously verified key.
+static_assert(sizeof(SymConfig)==264,"RC8 NVS layout changed");
+class SymConfigGuard {
+ SymConfig trusted{};
+ bool known=false;
+ public:
+ void remember(const SymConfig& c){trusted=c;known=true;}
+ bool matches(const SymConfig& c)const{return known&&scValid(c)&&memcmp(&trusted,&c,sizeof c)==0;}
+ bool verify(const SymConfig& read,SymConfig& active){
+  if(!scValid(read)||(known&&memcmp(&trusted,&read,sizeof read)!=0))return false;
+  remember(read);active=read;return true;
+ }
+};
 // Copy/paste provisioning, identical to the module-generated code. Never sent via Pushover.
 inline bool scPairing(const char* code,SymConfig& out){
  if(!code||strncmp(code,"JVH1|",5))return false;
@@ -74,6 +90,7 @@ struct SymFrame {
  char boot[17]{};
 };
 inline bool scPayload(const SymFrame& f,const char* version,char* out,size_t cap){
+ if(!f.seq||!f.epoch||!memchr(f.boot,0,sizeof f.boot)||!scHex(f.boot,16))return false;
  int n=snprintf(out,cap,
  "{\"v\":1,\"device\":\"heizomat\",\"fw\":\"%s\",\"boot\":\"%s\",\"seq\":%lu,\"ts\":%lu,\"armed\":%u,\"alarm\":%u,\"candidate\":%u,\"audio\":%u,\"storage\":%u,\"push_ok\":%u,\"journal_ok\":%u,\"alarms\":%lu,\"last_alarm\":%lu,\"push_count\":%lu}",
  version,f.boot,(unsigned long)f.seq,(unsigned long)f.epoch,unsigned(f.state.armed),unsigned(f.state.alarm),unsigned(f.state.candidate),unsigned(f.state.audio),unsigned(f.state.storage),unsigned(f.state.pushOK),unsigned(f.state.journalOK),(unsigned long)f.state.alarms,(unsigned long)f.state.lastAlarm,(unsigned long)f.state.accepted);

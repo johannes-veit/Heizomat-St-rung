@@ -30,7 +30,7 @@ class WifiRecovery {
  uint64_t retryAt=0,resetAt=0,resumeAt=0,nextRadioReset=0;
  public:
  bool paused()const{return powering;}
- Action tick(uint64_t t,bool connected,bool configured,bool permitted,bool forceReset=false){
+ Action tick(uint64_t t,bool connected,bool configured,bool permitted,bool forceReset=false,bool awaitingAddress=false){
   if(powering){
    if(t<resumeAt||!permitted)return NONE;
    powering=false;retryAt=t+RetryMs;resetAt=t+ResetMs;
@@ -44,7 +44,12 @@ class WifiRecovery {
   if(!offline){offline=true;retryAt=t;resetAt=t+ResetMs;}
   if(!permitted)return NONE;
   if(t>=resetAt&&t>=nextRadioReset){nextRadioReset=t+900000;powering=true;resumeAt=t+OffMs;return RESET_RADIO;}
-  if(t>=retryAt){retryAt=t+RetryMs;return CONNECT;}
+  if(t>=retryAt){
+   retryAt=t+RetryMs;
+   if(awaitingAddress&&t<resetAt)return NONE;
+   if(awaitingAddress)resetAt=t+ResetMs; // targeted retry during radio cooldown
+   return CONNECT;
+  }
   return NONE;
  }
 };
@@ -72,3 +77,4 @@ class TransportRecovery {
  uint32_t errors()const{return failures;}
 };
 }
+

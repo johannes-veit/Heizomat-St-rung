@@ -1,4 +1,5 @@
 #include "WifiRecovery.h"
+#include "SymconCore.h"
 #include <cassert>
 #include <cstdio>
 using namespace hm;
@@ -58,6 +59,34 @@ int main(){
  TransportRecovery clock;clock.link(1,true);
  assert(!clock.due(300000,false));assert(clock.due(300001,false));
  assert(!clock.due(300001,true));
+ // Association without an address must not be interrupted at 30s.
+ R dhcp;assert(dhcp.tick(0,false,true,true)==R::CONNECT);
+ assert(dhcp.tick(30000,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(60000,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(90000,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(119999,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(120000,false,true,true,false,true)==R::RESET_RADIO);
+ assert(dhcp.tick(121000,false,true,true)==R::RESUME_RADIO);
+ assert(dhcp.tick(151000,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(241000,false,true,true,false,true)==R::CONNECT); // cooldown: targeted retry
+ assert(dhcp.tick(271000,false,true,true,false,true)==R::NONE);
+ assert(dhcp.tick(280000,true,true,true)==R::NONE);
+ // NVS transient corruption: never rotate the existing coupling secret,
+ // recover verified data automatically, reject a different valid key.
+ SymConfig original{},active{};
+ assert(scPairing("JVH1|https://example.ipmagic.de/hook/jvheizomat|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",original));
+ SymConfigGuard guard;assert(guard.verify(original,active));assert(guard.matches(active));
+ SymConfig damaged=original;damaged.magic=0;
+ assert(!guard.verify(damaged,active)&&guard.matches(active));
+ damaged=original;damaged.secret[0]='a';assert(scValid(damaged));
+ assert(!guard.verify(damaged,active)&&guard.matches(active));
+ active.secret[0]='a';assert(!guard.matches(active));
+ assert(guard.verify(original,active)&&guard.matches(active));
+ SymFrame frame{};char payload[512];
+ frame.epoch=1700000000;frame.seq=1;strcpy(frame.boot,"0123456789abcdef");
+ assert(scPayload(frame,"0.2.5-RC9",payload,sizeof payload));
+ memset(frame.boot,'a',sizeof frame.boot);
+ assert(!scPayload(frame,"0.2.5-RC9",payload,sizeof payload));
  // Valid static network (documentation-only simulated subnet).
  FixedNetwork n{};strcpy(n.ssid,"example");
  n.ip={{192,0,2,45}};n.mask={{255,255,255,0}};
@@ -70,5 +99,6 @@ int main(){
  invalid=n;invalid.dns1={{0,0,0,0}};assert(!invalid.valid());
  invalid=n;invalid.magic=0;assert(!invalid.valid());
  invalid=n;memset(invalid.ssid,'A',sizeof invalid.ssid);assert(!invalid.valid());
- printf("PASS: cold start, 30s retries, 120s recovery, transfer guard, 24h outage, reconnect, transport and static network validation (%u radio resets, %u resumes, %u attempts)\\n",resets,resumes,connects);
+ printf("PASS: cold start, 30s retries, 120s recovery, transfer guard, 24h outage, reconnect, transport and static network validation (%u radio resets, %u resumes, %u attempts)\n",resets,resumes,connects);
 }
+
