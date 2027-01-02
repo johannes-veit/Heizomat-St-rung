@@ -30,7 +30,7 @@ int main(){
   if(act==R::RESUME_RADIO)++resumes;
   if(act==R::CONNECT)++connects;
  }
- assert(resets>=700&&resets<=720&&resumes<=resets&&resets-resumes<=1&&connects>2000);
+ assert(resets==96&&resumes<=resets&&resets-resumes<=1&&connects>2000);
  if(b.paused())assert(b.tick(86402000,false,true,true)==R::RESUME_RADIO);
  assert(b.tick(86403000,true,true,true)==R::NONE);
  assert(b.tick(86404000,false,true,true)==R::CONNECT);
@@ -47,8 +47,12 @@ int main(){
  assert(tr.due(390000,true));
  R force;assert(force.tick(390000,true,true,false,true)==R::NONE);
  assert(force.tick(390001,true,true,true,true)==R::RESET_RADIO);
+ assert(force.tick(390500,true,true,true,true)==R::NONE);
  tr.repaired(390001);tr.link(390002,false);tr.link(391001,true);
  assert(force.tick(391001,false,true,true)==R::RESUME_RADIO);
+ assert(force.tick(391002,true,true,true,true)==R::NONE);
+ assert(force.tick(1290000,true,true,true,true)==R::NONE);
+ assert(force.tick(1290001,true,true,true,true)==R::RESET_RADIO);
  tr.result(400000,-1);tr.result(500000,-1);tr.result(600000,-1);
  assert(!tr.due(700000,true));assert(tr.due(1290001,true));
  TransportRecovery clock;clock.link(1,true);
