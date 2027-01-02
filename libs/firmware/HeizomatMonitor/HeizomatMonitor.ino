@@ -28,7 +28,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 
-constexpr const char* VERSION="0.2.5-RC8";
+constexpr const char* VERSION="0.2.5-RC9";
 constexpr int MIC_CLK=39,MIC_DATA=38,BTN=41,LED_PIN=35;
 constexpr uint32_t FRAME_MS=20;
 constexpr uint32_t MAX_AUDIO_GAP=200;
@@ -42,7 +42,7 @@ QueueHandle_t notices=nullptr;
 TaskHandle_t audioHandle=nullptr,pushHandle=nullptr,supervisorHandle=nullptr,ledHandle=nullptr;
 QueueHandle_t pushJobs=nullptr,pushResults=nullptr;
 struct PushResult {uint32_t id=0;int code=0,tlsError=0;uint32_t retrySec=0;bool accepted=false,sym=false;};
-struct NetJob {hm::Notice notice{};hm::SymFrame frame{};bool sym=false;};
+struct NetJob {hm::Notice notice{};hm::SymFrame frame{};hm::SymConfig config{};bool sym=false;};
 hm::SymConfig symCfg;
 hm::SymJournal symJournal;
 hm::SymSchedule symSchedule;
@@ -458,22 +458,23 @@ bool hmacHex(const char* key,const char* text,char out[65]){
  constexpr char hex[]="0123456789abcdef";
  for(unsigned i=0;i<32;++i){out[i*2]=hex[digest[i]>>4];out[i*2+1]=hex[digest[i]&15];}out[64]=0;return true;
 }
-PushResult performSymcon(const hm::SymFrame& frame){
+PushResult performSymcon(const hm::SymFrame& frame,const hm::SymConfig& config){
  PushResult r;r.sym=true;r.id=frame.seq;
+ if(!hm::scValid(config)||!config.enabled){r.code=-1206;return r;}
  char payload[512],encoded[700],signature[65],ackInput[69],ack[65];
  if(!hm::scPayload(frame,VERSION,payload,sizeof payload)){r.code=-1201;return r;}
  size_t encodedLen=0;
  if(mbedtls_base64_encode((unsigned char*)encoded,sizeof encoded,&encodedLen,(const unsigned char*)payload,strlen(payload))!=0||encodedLen>=sizeof encoded){r.code=-1202;return r;}
  encoded[encodedLen]=0;
- if(!hmacHex(symCfg.secret,encoded,signature)){r.code=-1203;return r;}
+ if(!hmacHex(config.secret,encoded,signature)){r.code=-1203;return r;}
  snprintf(ackInput,sizeof ackInput,"ack:%s",signature);
  // ackInput needs 4+64+1; verify HMAC of request signature is returned by receiver.
- if(!hmacHex(symCfg.secret,ackInput,ack)){r.code=-1204;return r;}
+ if(!hmacHex(config.secret,ackInput,ack)){r.code=-1204;return r;}
  WiFiClientSecure tls;tls.setCACert(HM_SYMCON_ROOTS);tls.setHandshakeTimeout(10);
  HTTPClient http;http.setReuse(false);http.setConnectTimeout(5000);http.setTimeout(5000);
  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
  const char* headers[]={"Retry-After"};http.collectHeaders(headers,1);
- if(!http.begin(tls,symCfg.url)){r.code=-1205;return r;}
+ if(!http.begin(tls,config.url)){r.code=-1205;return r;}
  String body=String("{\"p\":\"")+encoded+"\",\"sig\":\""+signature+"\"}";
  http.addHeader("Content-Type","application/json");
  r.code=http.POST(body);
@@ -494,7 +495,7 @@ void pushTask(void*){
  NetJob j;
  for(;;){
   if(xQueueReceive(pushJobs,&j,portMAX_DELAY)==pdTRUE){
-   PushResult r=j.sym?performSymcon(j.frame):performPush(j.notice);
+   PushResult r=j.sym?performSymcon(j.frame,j.config):performPush(j.notice);
    xQueueSend(pushResults,&r,portMAX_DELAY);
   }
  }
@@ -517,7 +518,7 @@ bool trySymcon(uint64_t t,bool overdueOnly=false){
  if(overdueOnly?!symSchedule.overdueSlot(t,state,true):!symSchedule.due(t,state,true))return false;
  // Acoustic qualification runs independently; don't suppress healthy
  // heartbeats for an indefinitely fluctuating near-threshold candidate.
- NetJob job;job.sym=true;job.frame.state=state;job.frame.epoch=epoch();
+ NetJob job;job.sym=true;job.config=symCfg;job.frame.state=state;job.frame.epoch=epoch();
  if(++symSeq==0)++symSeq;job.frame.seq=symSeq;bootId.toCharArray(job.frame.boot,sizeof job.frame.boot);
  if(xQueueSend(pushJobs,&job,0)!=pdTRUE)return false;
  symInFlight=true;symStarted=t;symSchedule.start(t,state);symStatus="HTTPS-Lebenszeichen laeuft";++symAttempts;return true;
@@ -551,10 +552,10 @@ void sendOne(){
    if(!symInFlight||r.id!=symSeq){symStatus="Interner Symcon-Queue-Konflikt";saveOutbox();ESP.restart();return;}
    symInFlight=false;symHttp=r.code;symTlsError=r.tlsError;symSchedule.finish(t,r.accepted,r.retrySec);
    if(r.accepted)++symAccepted;
-   if((r.code==403||r.code==409)&&(!lastClockRetry||t-lastClockRetry>=120000)){
+   if((r.code==409)&&(!lastClockRetry||t-lastClockRetry>=120000)){
     lastClockRetry=t?t:1;RiskGuard guard(hm::RiskPhase::Radio);configTime(0,0,"pool.ntp.org","time.cloudflare.com");
    }
-   symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":"Symcon nicht bestaetigt; Wiederholung geplant";
+   symStatus=r.accepted?"Symcon hat Zustand signiert bestaetigt":(r.code==403?"Symcon HTTP 403: Anfrage abgelehnt; Authentifizierung pruefen":"Symcon nicht bestaetigt; Wiederholung geplant");
   }else{
   if(inFlight!=r.id||!outbox.count||outbox.items[0].id!=r.id){
    pushStatus="Interner Queue-Konflikt; Neustart zur Sicherung";saveOutbox();ESP.restart();return;
