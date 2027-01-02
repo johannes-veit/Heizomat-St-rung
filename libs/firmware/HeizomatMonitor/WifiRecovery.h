@@ -27,7 +27,7 @@ class WifiRecovery {
  static constexpr uint64_t RetryMs=30000, ResetMs=120000, OffMs=1000;
  private:
  bool offline=false, powering=false;
- uint64_t retryAt=0,resetAt=0,resumeAt=0;
+ uint64_t retryAt=0,resetAt=0,resumeAt=0,nextRadioReset=0;
  public:
  bool paused()const{return powering;}
  Action tick(uint64_t t,bool connected,bool configured,bool permitted,bool forceReset=false){
@@ -36,13 +36,14 @@ class WifiRecovery {
    powering=false;retryAt=t+RetryMs;resetAt=t+ResetMs;
    return RESUME_RADIO;
   }
-  if(connected&&configured&&permitted&&forceReset){
+  if(connected&&configured&&permitted&&forceReset&&t>=nextRadioReset){
+   nextRadioReset=t+900000;
    offline=true;powering=true;resumeAt=t+OffMs;return RESET_RADIO;
   }
   if(connected||!configured){offline=false;return NONE;}
   if(!offline){offline=true;retryAt=t;resetAt=t+ResetMs;}
   if(!permitted)return NONE;
-  if(t>=resetAt){powering=true;resumeAt=t+OffMs;return RESET_RADIO;}
+  if(t>=resetAt&&t>=nextRadioReset){nextRadioReset=t+900000;powering=true;resumeAt=t+OffMs;return RESET_RADIO;}
   if(t>=retryAt){retryAt=t+RetryMs;return CONNECT;}
   return NONE;
  }
